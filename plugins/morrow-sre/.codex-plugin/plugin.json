@@ -1,0 +1,6 @@
+{
+  "name": "morrow-sre",
+  "display_name": "Morrow SRE",
+  "description": "Reviews Morrow changes and open work for production readiness and files concrete operational-risk issues.",
+  "version": "0.1.0"
+}

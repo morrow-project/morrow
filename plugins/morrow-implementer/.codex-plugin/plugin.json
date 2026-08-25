@@ -1,0 +1,6 @@
+{
+  "name": "morrow-implementer",
+  "display_name": "Morrow Implementer",
+  "description": "Sequentially implements Morrow GitHub issues through verification, commit, push, and pull request.",
+  "version": "0.1.0"
+}
