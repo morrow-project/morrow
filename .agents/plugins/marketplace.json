@@ -1,0 +1,32 @@
+{
+  "name": "morrow-local",
+  "interface": {
+    "displayName": "Morrow Local Plugins"
+  },
+  "plugins": [
+    {
+      "name": "morrow-implementer",
+      "source": {
+        "source": "local",
+        "path": "./plugins/morrow-implementer"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Development"
+    },
+    {
+      "name": "morrow-sre",
+      "source": {
+        "source": "local",
+        "path": "./plugins/morrow-sre"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Development"
+    }
+  ]
+}
