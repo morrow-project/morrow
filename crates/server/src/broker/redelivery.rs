@@ -31,10 +31,7 @@ impl Morrow {
             group.expire(now);
         });
         if let Some(cluster) = self.cluster_runtime().await {
-            crate::broker_ensure!(
-                self.reserve_retention_work().await,
-                "retention work budget exhausted"
-            );
+            self.acquire_retention_work().await;
             let result = cluster.enforce_retention(now);
             self.release_retention_work().await;
             result?;
@@ -52,10 +49,7 @@ impl Morrow {
             for change in &changes {
                 self.partition_logs.advance_retention(change)?;
             }
-            crate::broker_ensure!(
-                self.reserve_retention_work().await,
-                "retention work budget exhausted"
-            );
+            self.acquire_retention_work().await;
             let mut inner = self.inner.lock().await;
             let released = inner.apply_retention_changes(&changes, &tenants);
             self.release_retention_work().await;
