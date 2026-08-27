@@ -640,12 +640,13 @@ impl ReplicaDataStore {
         stream: &str,
         partition: PartitionId,
         after: Option<u64>,
+        through: Option<u64>,
     ) -> Result<Vec<MessageEnvelope>> {
-        let Some(high_watermark) = metadata
+        let metadata_high_watermark = metadata
             .partition_commits
             .get(&partition_key(stream, partition.0))
-            .map(|commit| commit.high_watermark)
-        else {
+            .map(|commit| commit.high_watermark);
+        let Some(high_watermark) = metadata_high_watermark.or(through).max(through) else {
             return Ok(Vec::new());
         };
         let start = after.map_or(0, |offset| offset.saturating_add(1));
