@@ -99,6 +99,7 @@ mod route_state;
 mod route_tls;
 mod state;
 mod subject_helpers;
+mod wal_append_batch;
 mod wal_runtime;
 mod websocket;
 

@@ -47,7 +47,8 @@ durability work rather than merely measuring concurrent single-record writes.
 
 Standalone partition appends are coalesced by the WAL worker before they are
 written. Compatible records for one stream partition share a bounded append
-batch (up to 256 records or 8 MiB). The worker waits at most 1 ms by default
-for more records; operators can tune that window with
-`MORROW_WAL_PARTITION_APPEND_BATCH_DELAY_MS` (0--100 ms). Records from other
-partitions remain ordered and are not mixed into the batch.
+batch (up to 256 records or 8 MiB). By default the worker only takes records
+that are already queued and never waits for more, so an idle WAL adds no
+latency. Operators can opt into a bounded wait with
+`MORROW_WAL_PARTITION_APPEND_BATCH_DELAY_MS` (0--100 ms, read once at startup).
+Records from other partitions remain ordered and are not mixed into the batch.

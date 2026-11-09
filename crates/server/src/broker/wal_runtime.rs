@@ -1,13 +1,14 @@
+use super::wal_append_batch::{
+    MAX_PARTITION_APPEND_BATCH_BYTES, MAX_PARTITION_APPEND_BATCH_RECORDS, PartitionAppendBatch,
+    collect_partition_append_batch, partition_append_estimated_bytes,
+};
 use super::*;
 use crate::wal::GroupStateRecord;
 use std::collections::HashMap;
-use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{self, SyncSender};
 use std::time::Duration;
 
 const WAL_QUEUE_CAPACITY: usize = 128;
-const MAX_PARTITION_APPEND_BATCH_RECORDS: usize = 256;
-const MAX_PARTITION_APPEND_BATCH_BYTES: usize = 8 * 1024 * 1024;
-const MAX_PARTITION_APPEND_BATCH_DELAY_MS: u64 = 100;
 
 #[derive(Clone)]
 pub(super) struct WalRuntime {
@@ -26,7 +27,7 @@ struct FlushState {
     waiters: Vec<tokio::sync::oneshot::Sender<Result<()>>>,
 }
 
-enum WalCommand {
+pub(super) enum WalCommand {
     PartitionAppend(PartitionAppendRecord, mpsc::Sender<Result<()>>),
     PartitionAppendBatch(Vec<PartitionAppendRecord>, mpsc::Sender<Result<()>>),
     ConsumerUpsert(ConsumerRecord, mpsc::Sender<Result<()>>),
@@ -494,42 +495,12 @@ fn wal_worker(mut wal: Wal, receiver: mpsc::Receiver<WalCommand>) {
         match command {
             WalCommand::PartitionAppend(record, response) => {
                 let batch_started = std::time::Instant::now();
-                let partition = (record.stream.clone(), record.partition);
-                let mut records = vec![record];
-                let mut responses = vec![response];
-                let mut estimated_bytes = records
-                    .iter()
-                    .map(partition_append_estimated_bytes)
-                    .sum::<usize>();
-                let deadline = std::time::Instant::now()
-                    + Duration::from_millis(partition_append_batch_delay_ms());
-                while records.len() < MAX_PARTITION_APPEND_BATCH_RECORDS {
-                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    match receiver.recv_timeout(remaining) {
-                        Ok(WalCommand::PartitionAppend(record, response))
-                            if (record.stream.clone(), record.partition) == partition =>
-                        {
-                            let record_bytes = partition_append_estimated_bytes(&record);
-                            if estimated_bytes.saturating_add(record_bytes)
-                                > MAX_PARTITION_APPEND_BATCH_BYTES
-                            {
-                                pending = Some(WalCommand::PartitionAppend(record, response));
-                                break;
-                            }
-                            estimated_bytes = estimated_bytes.saturating_add(record_bytes);
-                            records.push(record);
-                            responses.push(response);
-                        }
-                        Ok(command) => {
-                            pending = Some(command);
-                            break;
-                        }
-                        Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
-                    }
-                }
+                let PartitionAppendBatch {
+                    records,
+                    responses,
+                    pending: next,
+                } = collect_partition_append_batch(record, response, &receiver);
+                pending = next;
                 let batch_result = wal.append_partition_append_batch(&records);
                 let outcomes = (0..records.len())
                     .map(|_| match &batch_result {
@@ -667,18 +638,6 @@ fn wal_worker(mut wal: Wal, receiver: mpsc::Receiver<WalCommand>) {
             }
         }
     }
-}
-
-fn partition_append_batch_delay_ms() -> u64 {
-    std::env::var("MORROW_WAL_PARTITION_APPEND_BATCH_DELAY_MS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(1)
-        .min(MAX_PARTITION_APPEND_BATCH_DELAY_MS)
-}
-
-fn partition_append_estimated_bytes(record: &PartitionAppendRecord) -> usize {
-    record.stream.len() + record.subject.len() + std::mem::size_of::<u64>() * 2
 }
 
 #[cfg(test)]
