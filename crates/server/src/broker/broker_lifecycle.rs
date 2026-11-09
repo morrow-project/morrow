@@ -2562,6 +2562,13 @@ impl Morrow {
         let mut reader = BufReader::new(reader);
         let mut session_result = Ok(());
         loop {
+            if let Err(err) = self
+                .flush_deferred_publishes_when_idle(id, reader.buffer().is_empty())
+                .await
+            {
+                session_result = Err(err);
+                break;
+            }
             let read = async {
                 protocol::read_command(
                     &mut reader,
@@ -2602,6 +2609,11 @@ impl Morrow {
             }
         }
 
+        if let Err(err) = self.flush_deferred_publishes(id).await
+            && session_result.is_ok()
+        {
+            session_result = Err(err);
+        }
         self.remove_client(id).await?;
         writer_task.abort();
         session_result

@@ -649,43 +649,8 @@ impl Morrow {
         self.run_after_commit_middleware(publisher_id, &record)
             .await?;
 
-        if ack.is_none_or(|ack| ack.level == protocol::AckLevel::HighDurability) {
-            match self.hooks.durable_publish_flush_mode {
-                DurablePublishFlushMode::SleepThenFlush => {
-                    self.wal
-                        .flush_partitions_grouped(
-                            self.partition_logs.clone(),
-                            record
-                                .stream
-                                .clone()
-                                .ok_or_else(|| BrokerError::msg("durable record has no stream"))?,
-                            crate::stream::PartitionId(record.partition.ok_or_else(|| {
-                                BrokerError::msg("durable record has no partition")
-                            })?),
-                            self.config.fsync_interval(),
-                        )
-                        .await?;
-                    self.wal.flush_grouped(self.config.fsync_interval()).await?;
-                }
-                #[cfg(test)]
-                DurablePublishFlushMode::FlushImmediately => {
-                    self.wal
-                        .flush_partitions_grouped(
-                            self.partition_logs.clone(),
-                            record
-                                .stream
-                                .clone()
-                                .ok_or_else(|| BrokerError::msg("durable record has no stream"))?,
-                            crate::stream::PartitionId(record.partition.ok_or_else(|| {
-                                BrokerError::msg("durable record has no partition")
-                            })?),
-                            Duration::ZERO,
-                        )
-                        .await?;
-                    self.wal.flush_grouped(Duration::ZERO).await?;
-                }
-            }
-        }
+        self.flush_stream_publish(publisher_id, ack, &record)
+            .await?;
         drop(storage_operation);
         self.schedule_physical_compaction().await;
 

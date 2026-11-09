@@ -28,6 +28,16 @@ producer acknowledgements are sent only after the partition append and control
 WAL record complete. `HIGH_DURABILITY` additionally waits for the selected
 partition and control WAL fsyncs. Cluster durability continues to use the
 replication boundary selected by the producer acknowledgement level.
+
+A stream publish with no producer acknowledgement requested is appended
+immediately but its fsyncs are deferred. The connection flushes the partition
+logs and control WAL once its read buffer is empty, before it waits for the
+next command, and again when it disconnects. Pipelined publishers therefore
+share one fsync pair per read burst. Unacknowledged publishes carry no
+guarantee at level 0, so a crash can lose only messages the client was never
+told were accepted. Publishes from a connection that is not registered flush
+immediately.
+
 # Grouped durability barriers
 
 High-durability publishes append their record first, then join a bounded WAL

@@ -75,6 +75,7 @@ mod cluster_runtime;
 mod compaction;
 mod consumer;
 mod consumer_group_commands;
+mod deferred_durability;
 mod delivery_index;
 mod fake_cluster;
 mod fake_cluster_types;
