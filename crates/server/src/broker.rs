@@ -102,6 +102,7 @@ mod state;
 mod subject_helpers;
 mod wal_append_batch;
 mod wal_runtime;
+mod wal_sync_clock;
 mod websocket;
 
 pub use self::broker::Morrow;

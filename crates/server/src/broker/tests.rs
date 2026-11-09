@@ -718,3 +718,4 @@ mod state_sharding_tests;
 mod stream_retention_tests;
 mod wal_append_batch_tests;
 mod wal_runtime_tests;
+mod wal_sync_clock_tests;

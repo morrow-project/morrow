@@ -2,6 +2,7 @@ use super::wal_append_batch::{
     MAX_PARTITION_APPEND_BATCH_BYTES, MAX_PARTITION_APPEND_BATCH_RECORDS, PartitionAppendBatch,
     collect_partition_append_batch, partition_append_estimated_bytes,
 };
+use super::wal_sync_clock::SyncClock;
 use super::*;
 use crate::wal::GroupStateRecord;
 use std::collections::HashMap;
@@ -16,6 +17,7 @@ pub(super) struct WalRuntime {
     next_publish_seq: Arc<AtomicU64>,
     flush_coordinator: Arc<FlushCoordinator>,
     partition_flush_coordinators: Arc<tokio::sync::Mutex<HashMap<String, Arc<FlushCoordinator>>>>,
+    sync_clock: Arc<SyncClock>,
 }
 
 struct FlushCoordinator {
@@ -88,10 +90,15 @@ pub(super) struct DeliveryBatchEntry {
 impl WalRuntime {
     pub(super) fn new(wal: Wal) -> Self {
         let next_publish_seq = wal.next_publish_seq();
+        let sync_clock = Arc::new(SyncClock::new(
+            wal.last_sync_instant(),
+            wal.fsync_interval(),
+        ));
         let (sender, receiver) = mpsc::sync_channel(WAL_QUEUE_CAPACITY);
+        let worker_clock = sync_clock.clone();
         std::thread::Builder::new()
             .name("morrow-wal".to_string())
-            .spawn(move || wal_worker(wal, receiver))
+            .spawn(move || wal_worker(wal, receiver, worker_clock))
             .expect("spawning WAL worker");
         Self {
             sender,
@@ -103,6 +110,7 @@ impl WalRuntime {
                 }),
             }),
             partition_flush_coordinators: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            sync_clock,
         }
     }
 
@@ -139,14 +147,6 @@ impl WalRuntime {
     /// response waits never block a Tokio worker. The synchronous methods are
     /// retained for startup/recovery code that is not running on an async
     /// executor.
-    pub(super) async fn append_partition_append_async(
-        &self,
-        record: PartitionAppendRecord,
-    ) -> Result<()> {
-        self.request_async(move |response| WalCommand::PartitionAppend(record, response))
-            .await
-    }
-
     pub(super) fn append_consumer_upsert(&self, record: &ConsumerRecord) -> Result<()> {
         self.request(|response| WalCommand::ConsumerUpsert(record.clone(), response))
     }
@@ -316,6 +316,9 @@ impl WalRuntime {
     }
 
     pub(super) async fn flush_due(&self) -> Result<()> {
+        if !self.sync_clock.sync_due() {
+            return Ok(());
+        }
         let runtime = self.clone();
         tokio::task::spawn_blocking(move || runtime.request(WalCommand::FlushDue))
             .await
@@ -482,7 +485,7 @@ impl WalRuntime {
     }
 }
 
-fn wal_worker(mut wal: Wal, receiver: mpsc::Receiver<WalCommand>) {
+fn wal_worker(mut wal: Wal, receiver: mpsc::Receiver<WalCommand>, sync_clock: Arc<SyncClock>) {
     let mut pending = None;
     loop {
         let command = match pending.take() {
@@ -637,6 +640,7 @@ fn wal_worker(mut wal: Wal, receiver: mpsc::Receiver<WalCommand>) {
                 let _ = response.send(Ok(wal.status(retained_message_count, consumer_count)));
             }
         }
+        sync_clock.record_sync(wal.last_sync_instant());
     }
 }
 

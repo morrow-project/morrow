@@ -300,6 +300,14 @@ impl Wal {
         Ok(())
     }
 
+    pub(crate) fn last_sync_instant(&self) -> Instant {
+        self.last_sync
+    }
+
+    pub(crate) fn fsync_interval(&self) -> Duration {
+        self.fsync_interval
+    }
+
     pub fn flush(&mut self) -> Result<()> {
         let started = Instant::now();
         self.file

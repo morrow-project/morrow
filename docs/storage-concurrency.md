@@ -19,6 +19,12 @@ blocking pool. Waiting for a permit or queue capacity is the backpressure bounda
 between protocol tasks and storage workers; work is never queued without a
 bound.
 
+A stream publish takes one blocking hop for its partition append and its
+control-WAL reference together; the reference is still written before the
+publish is acknowledged. Checking whether an fsync is due reads a lock-free copy
+of the WAL's last sync time, so most publishes make no WAL round trip for that
+check. The copy may lag, which only causes an extra no-op request.
+
 An asynchronous read/write gate lets partition operations proceed concurrently
 but gives shutdown an exclusive fence before it flushes logs and checkpoints
 durable state.

@@ -542,20 +542,26 @@ impl Morrow {
         };
         let (record, released) = {
             let partition_logs = self.partition_logs.clone();
+            let wal = self.wal.clone();
             let permit = self
                 .storage_permits
                 .clone()
                 .acquire_owned()
                 .await
                 .map_err(|_| BrokerError::msg("storage worker pool closed"))?;
+            // The partition append and its WAL reference share one blocking hop.
+            // The reference is still written before the publish is acknowledged.
             let append_result = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                partition_logs.append_envelope(pending_envelope)
+                let envelope = partition_logs.append_envelope(pending_envelope)?;
+                let reference = PartitionAppendRecord::from(&envelope);
+                let wal_result = wal.append_partition_append(&reference);
+                Ok::<_, BrokerError>((envelope, wal_result))
             })
             .instrument(tracing::info_span!("morrow.partition.write"))
             .await;
-            let envelope = match append_result {
-                Ok(Ok(envelope)) => envelope,
+            let (envelope, wal_result) = match append_result {
+                Ok(Ok(appended)) => appended,
                 Ok(Err(error)) => return Err(error),
                 Err(error) => {
                     return Err(BrokerError::with_source(
@@ -565,8 +571,7 @@ impl Morrow {
                 }
             };
             disk_reservation.commit();
-            let reference = PartitionAppendRecord::from(&envelope);
-            self.wal.append_partition_append_async(reference).await?;
+            wal_result?;
             let shard_wait_started = Instant::now();
             let _state_shard_guard = self.state_shard_gates[shard].lock().await;
             self.metrics
