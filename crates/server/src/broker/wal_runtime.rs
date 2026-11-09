@@ -8,7 +8,7 @@ mod command;
 mod durability;
 mod worker;
 
-pub(super) use self::command::{DeliveryBatchEntry, WalCommand};
+pub(super) use self::command::{DeliveryBatchEntry, PartitionReply, WalCommand};
 use self::durability::{FlushCoordinator, FlushState};
 use self::worker::wal_worker;
 use super::wal_sync_clock::SyncClock;

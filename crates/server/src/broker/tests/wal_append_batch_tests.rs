@@ -1,7 +1,7 @@
 use super::super::wal_append_batch::{
     collect_partition_append_batch, partition_append_batch_delay,
 };
-use super::super::wal_runtime::WalCommand;
+use super::super::wal_runtime::{PartitionReply, WalCommand};
 use crate::wal::PartitionAppendRecord;
 use std::sync::mpsc;
 
@@ -21,7 +21,7 @@ fn queued_append(
 ) -> (WalCommand, mpsc::Receiver<crate::error::Result<()>>) {
     let (response, outcome) = mpsc::channel();
     (
-        WalCommand::PartitionAppend(append(seq, partition), response),
+        WalCommand::PartitionAppend(append(seq, partition), PartitionReply::Blocking(response)),
         outcome,
     )
 }
@@ -37,7 +37,8 @@ fn batch_window_defaults_to_zero_so_idle_appends_never_wait() {
 fn lone_append_returns_without_waiting_for_more_records() {
     let (_sender, receiver) = mpsc::sync_channel::<WalCommand>(8);
     let (response, _outcome) = mpsc::channel();
-    let batch = collect_partition_append_batch(append(1, 0), response, &receiver);
+    let batch =
+        collect_partition_append_batch(append(1, 0), PartitionReply::Blocking(response), &receiver);
     assert_eq!(batch.records.len(), 1);
     assert_eq!(batch.responses.len(), 1);
     assert!(batch.pending.is_none());
@@ -51,7 +52,8 @@ fn already_queued_compatible_appends_join_the_batch() {
     let (queued, _outcome) = queued_append(3, 0);
     sender.send(queued).unwrap();
     let (response, _first) = mpsc::channel();
-    let batch = collect_partition_append_batch(append(1, 0), response, &receiver);
+    let batch =
+        collect_partition_append_batch(append(1, 0), PartitionReply::Blocking(response), &receiver);
     let seqs: Vec<u64> = batch.records.iter().map(|record| record.seq).collect();
     assert_eq!(seqs, vec![1, 2, 3]);
     assert!(batch.pending.is_none());
@@ -63,7 +65,8 @@ fn other_partition_command_stops_the_batch_and_is_kept_pending() {
     let (queued, _outcome) = queued_append(2, 1);
     sender.send(queued).unwrap();
     let (response, _first) = mpsc::channel();
-    let batch = collect_partition_append_batch(append(1, 0), response, &receiver);
+    let batch =
+        collect_partition_append_batch(append(1, 0), PartitionReply::Blocking(response), &receiver);
     assert_eq!(batch.records.len(), 1);
     match batch.pending {
         Some(WalCommand::PartitionAppend(record, _)) => assert_eq!(record.partition, 1),

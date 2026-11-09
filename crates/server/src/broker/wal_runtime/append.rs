@@ -10,7 +10,26 @@ impl WalRuntime {
         &self,
         record: &PartitionAppendRecord,
     ) -> Result<()> {
-        self.request(|response| WalCommand::PartitionAppend(record.clone(), response))
+        self.request(|response| {
+            WalCommand::PartitionAppend(record.clone(), PartitionReply::Blocking(response))
+        })
+    }
+
+    /// Queue a partition reference without waiting for its outcome. Call it from
+    /// a blocking thread: the queue can be full, and the send then blocks.
+    /// Await the receiver to learn whether the reference was written.
+    pub(in crate::broker) fn enqueue_partition_append(
+        &self,
+        record: PartitionAppendRecord,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<()>>> {
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        self.sender
+            .send(WalCommand::PartitionAppend(
+                record,
+                PartitionReply::Async(reply),
+            ))
+            .map_err(|_| BrokerError::msg("WAL worker stopped"))?;
+        Ok(receiver)
     }
 
     pub(in crate::broker) fn append_partition_append_batch(

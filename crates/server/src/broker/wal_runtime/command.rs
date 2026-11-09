@@ -2,8 +2,29 @@ use super::super::*;
 use crate::wal::GroupStateRecord;
 use std::sync::mpsc;
 
+/// Where the outcome of a partition append is delivered.
+pub(in crate::broker) enum PartitionReply {
+    /// A caller that blocks on the reply, on a blocking or startup path.
+    Blocking(mpsc::Sender<Result<()>>),
+    /// An async publish that awaits the reply without holding a blocking thread.
+    Async(tokio::sync::oneshot::Sender<Result<()>>),
+}
+
+impl PartitionReply {
+    pub(in crate::broker) fn send(self, outcome: Result<()>) {
+        match self {
+            Self::Blocking(sender) => {
+                let _ = sender.send(outcome);
+            }
+            Self::Async(sender) => {
+                let _ = sender.send(outcome);
+            }
+        }
+    }
+}
+
 pub(in crate::broker) enum WalCommand {
-    PartitionAppend(PartitionAppendRecord, mpsc::Sender<Result<()>>),
+    PartitionAppend(PartitionAppendRecord, PartitionReply),
     PartitionAppendBatch(Vec<PartitionAppendRecord>, mpsc::Sender<Result<()>>),
     ConsumerUpsert(ConsumerRecord, mpsc::Sender<Result<()>>),
     ConsumerCursor(ConsumerCursorRecord, mpsc::Sender<Result<()>>),

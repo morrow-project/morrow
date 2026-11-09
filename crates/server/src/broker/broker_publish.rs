@@ -570,12 +570,14 @@ impl Morrow {
                 let _permit = permit;
                 let envelope = partition_logs.append_envelope(pending_envelope)?;
                 let reference = PartitionAppendRecord::from(&envelope);
-                let wal_result = wal.append_partition_append(&reference);
-                Ok::<_, BrokerError>((envelope, wal_result))
+                // Queue the reference and return; the publish awaits its write below,
+                // so this blocking thread is free for the next append.
+                let wal_receiver = wal.enqueue_partition_append(reference);
+                Ok::<_, BrokerError>((envelope, wal_receiver))
             })
             .instrument(tracing::info_span!("morrow.partition.write"))
             .await;
-            let (envelope, wal_result) = match append_result {
+            let (envelope, wal_receiver) = match append_result {
                 Ok(Ok(appended)) => appended,
                 Ok(Err(error)) => return Err(error),
                 Err(error) => {
@@ -586,6 +588,9 @@ impl Morrow {
                 }
             };
             disk_reservation.commit();
+            let wal_result = wal_receiver?
+                .await
+                .map_err(|_| BrokerError::msg("WAL worker dropped response"))?;
             wal_result?;
             let shard_wait_started = Instant::now();
             let _state_shard_guard = self.state_shard_gates[shard].lock().await;
