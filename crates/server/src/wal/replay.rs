@@ -1,4 +1,4 @@
-use super::wal::*;
+use super::files::*;
 use super::*;
 
 #[derive(Debug)]

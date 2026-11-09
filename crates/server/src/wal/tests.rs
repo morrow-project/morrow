@@ -8,7 +8,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use super::wal::{segment_path, segmented_paths, tmp_segment_path};
+use super::files::{segment_path, segmented_paths, tmp_segment_path};
 use super::*;
 
 static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -342,7 +342,7 @@ fn checkpoint_removes_covered_segments() {
 fn truncates_torn_final_active_record_on_replay() {
     let dir = TestDir::new();
     let path = segment_path(dir.path(), 1);
-    let mut file = super::wal::create_segment(&path).unwrap();
+    let mut file = super::files::create_segment(&path).unwrap();
     file.write_all(&100_u32.to_le_bytes()).unwrap();
     file.write_all(b"partial").unwrap();
     drop(file);
@@ -358,12 +358,12 @@ fn truncates_torn_final_active_record_on_replay() {
 fn corrupt_sealed_segment_fails_replay() {
     let dir = TestDir::new();
     let first = segment_path(dir.path(), 1);
-    let mut file = super::wal::create_segment(&first).unwrap();
+    let mut file = super::files::create_segment(&first).unwrap();
     file.write_all(&100_u32.to_le_bytes()).unwrap();
     file.write_all(b"partial").unwrap();
     drop(file);
     let second = segment_path(dir.path(), 2);
-    super::wal::create_segment(&second).unwrap();
+    super::files::create_segment(&second).unwrap();
 
     let err = Wal::open(
         dir.path(),
