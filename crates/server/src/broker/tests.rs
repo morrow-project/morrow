@@ -704,6 +704,7 @@ mod deferred_durability_tests;
 mod delivery_index_tests;
 mod flow_control_tests;
 mod middleware_tests;
+mod pipeline_tests;
 mod pull_tests;
 mod qos_tests;
 mod quota_tests;

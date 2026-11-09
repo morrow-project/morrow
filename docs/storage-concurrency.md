@@ -12,6 +12,12 @@ monotonic offsets, while appends and flushes for different partitions can make
 progress independently. High-durability publication flushes only the selected
 partition before flushing the control WAL.
 
+Acknowledged publishes on one connection may be pipelined: up to eight run
+concurrently per connection, and their work waits for foreground budget rather
+than failing when it is exhausted. Serial publishes still fail fast on an
+exhausted budget. Each pipelined publish still follows the same append, WAL and
+acknowledgement rules. See `PROTOCOL.md` for the ordering contract.
+
 Partition appends and fsyncs run on Tokio's blocking pool behind a 64-permit
 semaphore. Every control-WAL operation is ordered by a dedicated worker with a
 128-command bounded queue; fsync and checkpoint callers wait from Tokio's

@@ -76,7 +76,9 @@ impl Morrow {
         .map_err(|err| BrokerError::with_source("partition read worker failed", err))?
     }
 
-    pub(super) async fn publish(
+    /// `wait_for_budget` selects whether an exhausted foreground budget fails the
+    /// publish or waits for capacity (used by pipelined publishes).
+    pub(super) async fn publish_admitted(
         &self,
         publisher_id: u64,
         subject_name: String,
@@ -85,6 +87,7 @@ impl Morrow {
         key: Option<Vec<u8>>,
         payload: Vec<u8>,
         producer_ack: Option<protocol::ProducerAckRequest>,
+        wait_for_budget: bool,
     ) -> Result<()> {
         let traceparent = valid_traceparent(&headers).unwrap_or("none");
         let span = tracing::info_span!(
@@ -103,13 +106,25 @@ impl Morrow {
             .published_bytes_total
             .fetch_add(payload.len() as u64, Ordering::Relaxed);
         let payload_bytes = payload.len() as u64;
-        let _foreground_reservation = crate::work_scheduler::WorkReservation::try_acquire(
-            self.work_scheduler.clone(),
-            crate::work_scheduler::WorkClass::Foreground,
-            1,
-            payload_bytes,
-        )
-        .await;
+        let _foreground_reservation = if wait_for_budget {
+            Some(
+                crate::work_scheduler::WorkReservation::acquire_waiting(
+                    self.work_scheduler.clone(),
+                    crate::work_scheduler::WorkClass::Foreground,
+                    1,
+                    payload_bytes,
+                )
+                .await,
+            )
+        } else {
+            crate::work_scheduler::WorkReservation::try_acquire(
+                self.work_scheduler.clone(),
+                crate::work_scheduler::WorkClass::Foreground,
+                1,
+                payload_bytes,
+            )
+            .await
+        };
         crate::broker_ensure!(
             _foreground_reservation.is_some(),
             "foreground publish work budget exhausted"

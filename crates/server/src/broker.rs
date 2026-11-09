@@ -73,6 +73,7 @@ mod cluster_delta;
 mod cluster_operations;
 mod cluster_runtime;
 mod compaction;
+mod connection_pipeline;
 mod consumer;
 mod consumer_group_commands;
 mod deferred_durability;
