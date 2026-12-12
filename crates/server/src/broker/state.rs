@@ -231,6 +231,8 @@ pub(super) struct Client {
     pub(super) ack_contract_version: Option<u16>,
     pub(super) quota_tenant: String,
     pub(super) quota_usage: crate::quota::TenantQuotaUsage,
+    /// Unacknowledged stream publishes whose fsync is deferred to the end of the read burst.
+    pub(super) deferred_durability: bool,
 }
 
 #[derive(Debug, Clone)]

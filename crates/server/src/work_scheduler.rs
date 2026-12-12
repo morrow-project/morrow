@@ -33,6 +33,7 @@ pub struct WorkUsage {
 pub struct WorkScheduler {
     budgets: BTreeMap<WorkClass, WorkBudget>,
     usage: BTreeMap<WorkClass, WorkUsage>,
+    released: Arc<tokio::sync::Notify>,
 }
 
 /// A scheduler reservation that releases its usage even when the owning future
@@ -62,6 +63,39 @@ impl WorkReservation {
             bytes,
         })
     }
+
+    /// Like `try_acquire`, but waits for capacity instead of failing. Use it for
+    /// work that a connection has already accepted and can therefore hold.
+    pub async fn acquire_waiting(
+        scheduler: Arc<tokio::sync::Mutex<WorkScheduler>>,
+        class: WorkClass,
+        records: u64,
+        bytes: u64,
+    ) -> Self {
+        let released = scheduler.lock().await.released.clone();
+        loop {
+            let notified = released.notified();
+            tokio::pin!(notified);
+            // Register before checking, so a release between the check and the
+            // wait cannot be missed.
+            notified.as_mut().enable();
+            {
+                let mut guard = scheduler.lock().await;
+                if guard.has_capacity(class, records, bytes)
+                    && guard.try_reserve(class, records, bytes)
+                {
+                    drop(guard);
+                    return Self {
+                        scheduler,
+                        class,
+                        records,
+                        bytes,
+                    };
+                }
+            }
+            notified.await;
+        }
+    }
 }
 
 impl Drop for WorkReservation {
@@ -85,7 +119,22 @@ impl WorkScheduler {
             .keys()
             .map(|class| (*class, WorkUsage::default()))
             .collect();
-        Self { budgets, usage }
+        Self {
+            budgets,
+            usage,
+            released: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    /// Whether `try_reserve` would succeed, without counting a rejection.
+    pub fn has_capacity(&self, class: WorkClass, records: u64, bytes: u64) -> bool {
+        let Some(budget) = self.budgets.get(&class).copied() else {
+            return false;
+        };
+        let usage = self.usage(class);
+        usage.records.saturating_add(records) <= budget.max_records
+            && usage.bytes.saturating_add(bytes) <= budget.max_bytes
+            && usage.concurrency.saturating_add(1) <= budget.max_concurrency
     }
 
     pub fn try_reserve(&mut self, class: WorkClass, records: u64, bytes: u64) -> bool {
@@ -111,6 +160,7 @@ impl WorkScheduler {
         usage.records = usage.records.saturating_sub(records);
         usage.bytes = usage.bytes.saturating_sub(bytes);
         usage.concurrency = usage.concurrency.saturating_sub(1);
+        self.released.notify_one();
     }
 
     pub fn usage(&self, class: WorkClass) -> WorkUsage {

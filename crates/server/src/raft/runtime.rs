@@ -660,12 +660,13 @@ pub(super) async fn load_partition_delta(
     stream: String,
     partition: crate::stream::PartitionId,
     after: Option<u64>,
+    through: Option<u64>,
 ) -> Result<Vec<crate::partition_log::MessageEnvelope>> {
     tokio::task::spawn_blocking(move || {
         partition_data
             .lock()
             .map_err(|_| BrokerError::msg("partition data lock poisoned"))?
-            .catch_up_records(&metadata, &stream, partition, after)
+            .catch_up_records(&metadata, &stream, partition, after, through)
     })
     .await
     .map_err(|err| BrokerError::with_source("partition delta worker failed", err))?

@@ -239,6 +239,7 @@ impl Morrow {
                 ack_contract_version: None,
                 quota_tenant: crate::quota::DEFAULT_TENANT.to_string(),
                 quota_usage,
+                deferred_durability: false,
             },
         );
         quota_reservation.commit();
@@ -575,7 +576,7 @@ impl Morrow {
                         cursors,
                     })?;
                 }
-                self.wal.flush_due().await?;
+                self.wal.kick_flush_due();
                 let mut inner = self.inner.lock().await;
                 let consumer = inner.upsert_consumer(record, &self.config.streams);
                 consumer.members.insert(

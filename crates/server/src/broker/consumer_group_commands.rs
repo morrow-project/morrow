@@ -214,6 +214,6 @@ impl Morrow {
         } else {
             self.wal.append_group_state(group, &record)?;
         }
-        self.wal.flush_due().await
+        Ok(self.wal.kick_flush_due())
     }
 }

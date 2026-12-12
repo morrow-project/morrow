@@ -262,12 +262,16 @@ pub struct WalStatus {
     pub flushes: u64,
 }
 
+mod append;
 mod cursor;
+mod files;
+mod maintenance;
+mod open;
 mod record_io;
 mod replay;
 mod wal;
 
-use self::{cursor::*, record_io::*, replay::*};
+use self::{cursor::*, files::*, record_io::*, replay::*};
 
 #[cfg(test)]
 mod tests;

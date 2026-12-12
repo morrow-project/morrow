@@ -76,7 +76,9 @@ impl Morrow {
         .map_err(|err| BrokerError::with_source("partition read worker failed", err))?
     }
 
-    pub(super) async fn publish(
+    /// `wait_for_budget` selects whether an exhausted foreground budget fails the
+    /// publish or waits for capacity (used by pipelined publishes).
+    pub(super) async fn publish_admitted(
         &self,
         publisher_id: u64,
         subject_name: String,
@@ -85,6 +87,7 @@ impl Morrow {
         key: Option<Vec<u8>>,
         payload: Vec<u8>,
         producer_ack: Option<protocol::ProducerAckRequest>,
+        wait_for_budget: bool,
     ) -> Result<()> {
         let traceparent = valid_traceparent(&headers).unwrap_or("none");
         let span = tracing::info_span!(
@@ -103,13 +106,25 @@ impl Morrow {
             .published_bytes_total
             .fetch_add(payload.len() as u64, Ordering::Relaxed);
         let payload_bytes = payload.len() as u64;
-        let _foreground_reservation = crate::work_scheduler::WorkReservation::try_acquire(
-            self.work_scheduler.clone(),
-            crate::work_scheduler::WorkClass::Foreground,
-            1,
-            payload_bytes,
-        )
-        .await;
+        let _foreground_reservation = if wait_for_budget {
+            Some(
+                crate::work_scheduler::WorkReservation::acquire_waiting(
+                    self.work_scheduler.clone(),
+                    crate::work_scheduler::WorkClass::Foreground,
+                    1,
+                    payload_bytes,
+                )
+                .await,
+            )
+        } else {
+            crate::work_scheduler::WorkReservation::try_acquire(
+                self.work_scheduler.clone(),
+                crate::work_scheduler::WorkClass::Foreground,
+                1,
+                payload_bytes,
+            )
+            .await
+        };
         crate::broker_ensure!(
             _foreground_reservation.is_some(),
             "foreground publish work budget exhausted"
@@ -542,20 +557,28 @@ impl Morrow {
         };
         let (record, released) = {
             let partition_logs = self.partition_logs.clone();
+            let wal = self.wal.clone();
             let permit = self
                 .storage_permits
                 .clone()
                 .acquire_owned()
                 .await
                 .map_err(|_| BrokerError::msg("storage worker pool closed"))?;
+            // The partition append and its WAL reference share one blocking hop.
+            // The reference is still written before the publish is acknowledged.
             let append_result = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                partition_logs.append_envelope(pending_envelope)
+                let envelope = partition_logs.append_envelope(pending_envelope)?;
+                let reference = PartitionAppendRecord::from(&envelope);
+                // Queue the reference and return; the publish awaits its write below,
+                // so this blocking thread is free for the next append.
+                let wal_receiver = wal.enqueue_partition_append(reference);
+                Ok::<_, BrokerError>((envelope, wal_receiver))
             })
             .instrument(tracing::info_span!("morrow.partition.write"))
             .await;
-            let envelope = match append_result {
-                Ok(Ok(envelope)) => envelope,
+            let (envelope, wal_receiver) = match append_result {
+                Ok(Ok(appended)) => appended,
                 Ok(Err(error)) => return Err(error),
                 Err(error) => {
                     return Err(BrokerError::with_source(
@@ -565,8 +588,10 @@ impl Morrow {
                 }
             };
             disk_reservation.commit();
-            let reference = PartitionAppendRecord::from(&envelope);
-            self.wal.append_partition_append_async(reference).await?;
+            let wal_result = wal_receiver?
+                .await
+                .map_err(|_| BrokerError::msg("WAL worker dropped response"))?;
+            wal_result?;
             let shard_wait_started = Instant::now();
             let _state_shard_guard = self.state_shard_gates[shard].lock().await;
             self.metrics
@@ -649,43 +674,8 @@ impl Morrow {
         self.run_after_commit_middleware(publisher_id, &record)
             .await?;
 
-        if ack.is_none_or(|ack| ack.level == protocol::AckLevel::HighDurability) {
-            match self.hooks.durable_publish_flush_mode {
-                DurablePublishFlushMode::SleepThenFlush => {
-                    self.wal
-                        .flush_partitions_grouped(
-                            self.partition_logs.clone(),
-                            record
-                                .stream
-                                .clone()
-                                .ok_or_else(|| BrokerError::msg("durable record has no stream"))?,
-                            crate::stream::PartitionId(record.partition.ok_or_else(|| {
-                                BrokerError::msg("durable record has no partition")
-                            })?),
-                            self.config.fsync_interval(),
-                        )
-                        .await?;
-                    self.wal.flush_grouped(self.config.fsync_interval()).await?;
-                }
-                #[cfg(test)]
-                DurablePublishFlushMode::FlushImmediately => {
-                    self.wal
-                        .flush_partitions_grouped(
-                            self.partition_logs.clone(),
-                            record
-                                .stream
-                                .clone()
-                                .ok_or_else(|| BrokerError::msg("durable record has no stream"))?,
-                            crate::stream::PartitionId(record.partition.ok_or_else(|| {
-                                BrokerError::msg("durable record has no partition")
-                            })?),
-                            Duration::ZERO,
-                        )
-                        .await?;
-                    self.wal.flush_grouped(Duration::ZERO).await?;
-                }
-            }
-        }
+        self.flush_stream_publish(publisher_id, ack, &record)
+            .await?;
         drop(storage_operation);
         self.schedule_physical_compaction().await;
 
@@ -801,7 +791,7 @@ impl Morrow {
             inner.cleanup_acked_messages();
         }
         drop(inner);
-        self.wal.flush_due().await?;
+        self.wal.kick_flush_due();
         if valid {
             self.metrics
                 .acknowledgements_total
@@ -881,7 +871,7 @@ impl Morrow {
         .instrument(span)
         .await?;
         self.redelivery_notify.notify_one();
-        self.wal.flush_due().await?;
+        self.wal.kick_flush_due();
 
         self.metrics
             .delivery_attempts_total

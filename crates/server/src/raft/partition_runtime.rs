@@ -348,6 +348,7 @@ impl RaftRuntime {
                     requests[0].envelope.stream.as_str().to_string(),
                     requests[0].envelope.partition,
                     progress,
+                    requests[0].predecessor_offset,
                 )
                 .await?;
                 let catch_up_records = committed_records.len() as u64;

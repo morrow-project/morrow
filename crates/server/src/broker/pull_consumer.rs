@@ -157,7 +157,7 @@ impl Morrow {
             );
             inner.mark_consumer_ready(&consumer_id);
             drop(inner);
-            self.wal.flush_due().await?;
+            self.wal.kick_flush_due();
         }
         self.send_to(connection_id, protocol::consumer_ok("CREATE", &name))
             .await
@@ -191,7 +191,7 @@ impl Morrow {
             }
             inner.ready_consumers.remove(&consumer_id);
             drop(inner);
-            self.wal.flush_due().await?;
+            self.wal.kick_flush_due();
         }
         self.pull_waiters.cancel_consumer(&consumer_id);
         let quota_tenant = self
@@ -420,7 +420,7 @@ impl Morrow {
             .zip(leases)
             .map(|((_, _, _, message), lease)| PullDelivery { message, lease })
             .collect();
-        self.wal.flush_due().await?;
+        self.wal.kick_flush_due();
         Ok(PullBatch { deliveries, bytes })
     }
 
@@ -563,7 +563,7 @@ impl Morrow {
         inner.schedule_lease(consumer_id, seq, &record);
         drop(inner);
         self.redelivery_notify.notify_one();
-        self.wal.flush_due().await?;
+        self.wal.kick_flush_due();
         Ok(())
     }
 

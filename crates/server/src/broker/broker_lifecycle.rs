@@ -1,3 +1,4 @@
+use super::connection_pipeline::{MAX_PIPELINED_PUBLISHES, is_pipelineable};
 use super::delivery_index::scheduled_at_ms;
 use super::*;
 
@@ -1359,7 +1360,7 @@ impl Morrow {
         };
         let (status, reason) = if self.shutting_down.load(Ordering::Acquire) {
             ("degraded", Some("shutting_down"))
-        } else if self.storage_failure.load(Ordering::Relaxed) {
+        } else if self.storage_failure.load(Ordering::Relaxed) || self.wal.sync_failed() {
             ("degraded", Some("storage_failure"))
         } else if self.audit_failure.load(Ordering::Relaxed) {
             ("degraded", Some("audit_failure"))
@@ -2561,7 +2562,15 @@ impl Morrow {
 
         let mut reader = BufReader::new(reader);
         let mut session_result = Ok(());
+        let mut pipeline = tokio::task::JoinSet::new();
         loop {
+            if let Err(err) = self
+                .flush_deferred_publishes_when_idle(id, reader.buffer().is_empty())
+                .await
+            {
+                session_result = Err(err);
+                break;
+            }
             let read = async {
                 protocol::read_command(
                     &mut reader,
@@ -2590,8 +2599,17 @@ impl Morrow {
             };
             match command {
                 Ok(Some(command)) => {
-                    if let Err(err) = self.handle_command(id, command).await {
-                        let _ = self.send_to(id, protocol::err(&err.to_string())).await;
+                    // Pipeline only when more input is already buffered behind this command.
+                    if is_pipelineable(&command) && !reader.buffer().is_empty() {
+                        while pipeline.len() >= MAX_PIPELINED_PUBLISHES {
+                            let _ = pipeline.join_next().await;
+                        }
+                        self.spawn_pipelined(&mut pipeline, id, command);
+                    } else {
+                        while pipeline.join_next().await.is_some() {}
+                        if let Err(err) = self.handle_command(id, command).await {
+                            let _ = self.send_to(id, protocol::err(&err.to_string())).await;
+                        }
                     }
                 }
                 Ok(None) => break,
@@ -2602,6 +2620,12 @@ impl Morrow {
             }
         }
 
+        while pipeline.join_next().await.is_some() {}
+        if let Err(err) = self.flush_deferred_publishes(id).await
+            && session_result.is_ok()
+        {
+            session_result = Err(err);
+        }
         self.remove_client(id).await?;
         writer_task.abort();
         session_result

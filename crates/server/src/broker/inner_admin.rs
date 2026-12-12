@@ -474,7 +474,7 @@ impl Morrow {
         let purged = inner.purge_dead_letter(id)?;
         drop(inner);
         if purged {
-            self.wal.flush_due().await?;
+            self.wal.kick_flush_due();
         }
         Ok(purged)
     }
@@ -487,7 +487,7 @@ impl Morrow {
             self.metrics
                 .dead_letter_replay_outcomes_total
                 .fetch_add(1, Ordering::Relaxed);
-            self.wal.flush_due().await?;
+            self.wal.kick_flush_due();
             self.pull_waiters.notify_all();
             self.deliver_pending().await?;
         }
