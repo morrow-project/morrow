@@ -1,14 +1,21 @@
 use super::*;
 use crate::stream::StreamDefinition;
-use openraft::CommittedLeaderId;
+type CommittedLid = openraft::type_config::alias::CommittedLeaderIdOf<BrokerRaftConfig>;
 use std::io::Write;
 
-fn log_id(index: u64) -> LogId<u64> {
-    LogId::new(CommittedLeaderId::new(1, 1), index)
+fn applying(
+    entries: Vec<BrokerEntry>,
+) -> impl futures_util::Stream<Item = io::Result<openraft::storage::EntryResponder<BrokerRaftConfig>>>
++ Unpin {
+    futures_util::stream::iter(entries.into_iter().map(|entry| Ok((entry, None))))
 }
 
-fn blank_entry(index: u64) -> Entry<BrokerRaftConfig> {
-    Entry {
+fn log_id(index: u64) -> BrokerLogId {
+    BrokerLogId::new(CommittedLid::new(1), index)
+}
+
+fn blank_entry(index: u64) -> BrokerEntry {
+    BrokerEntry {
         log_id: log_id(index),
         payload: EntryPayload::Blank,
     }
@@ -126,7 +133,7 @@ async fn legacy_log_json_is_migrated_once_and_preserves_consensus_metadata() {
     let legacy = dir.path().join(LEGACY_LOG_FILE);
     let journal = dir.path().join(LOG_FILE);
     let legacy_data = LogStoreData {
-        vote: Some(Vote::new_committed(3, 1)),
+        vote: Some(BrokerVote::new_committed(3, 1)),
         committed: Some(log_id(7)),
         last_purged_log_id: Some(log_id(4)),
         logs: BTreeMap::new(),
@@ -139,7 +146,7 @@ async fn legacy_log_json_is_migrated_once_and_preserves_consensus_metadata() {
     assert_eq!(store.read_committed().await.unwrap(), Some(log_id(7)));
     assert_eq!(
         store.read_vote().await.unwrap(),
-        Some(Vote::new_committed(3, 1))
+        Some(BrokerVote::new_committed(3, 1))
     );
     assert!(journal.exists());
     assert!(!legacy.exists());
@@ -155,14 +162,17 @@ async fn synced_vote_and_commit_index_survive_reopen() {
     let journal = dir.path().join(LOG_FILE);
     let legacy = dir.path().join(LEGACY_LOG_FILE);
     let mut store = LogStore::open(journal.clone(), legacy.clone()).unwrap();
-    store.save_vote(&Vote::new_committed(5, 1)).await.unwrap();
+    store
+        .save_vote(&BrokerVote::new_committed(5, 1))
+        .await
+        .unwrap();
     store.save_committed(Some(log_id(12))).await.unwrap();
     drop(store);
 
     let mut reopened = LogStore::open(journal, legacy).unwrap();
     assert_eq!(
         reopened.read_vote().await.unwrap(),
-        Some(Vote::new_committed(5, 1))
+        Some(BrokerVote::new_committed(5, 1))
     );
     assert_eq!(reopened.read_committed().await.unwrap(), Some(log_id(12)));
 }
@@ -213,7 +223,7 @@ async fn interrupted_snapshot_rotation_recovers_the_atomic_snapshot() {
         nodes(),
     )
     .unwrap();
-    store.apply(vec![blank_entry(1)]).await.unwrap();
+    store.apply(applying(vec![blank_entry(1)])).await.unwrap();
     store.build_snapshot().await.unwrap();
 
     let mut file = std::fs::OpenOptions::new()
@@ -250,7 +260,10 @@ async fn concurrent_apply_and_snapshot_rotation_recover_the_latest_apply() {
     let mut snapshotter = store.clone();
     let applies = tokio::spawn(async move {
         for index in 1..=40 {
-            applier.apply(vec![blank_entry(index)]).await.unwrap();
+            applier
+                .apply(applying(vec![blank_entry(index)]))
+                .await
+                .unwrap();
         }
     });
     let snapshots = tokio::spawn(async move {
@@ -280,7 +293,7 @@ async fn delta_stream_advances_by_log_index_and_snapshot_install_forces_reconcil
     )
     .unwrap();
     store
-        .apply(vec![blank_entry(1), blank_entry(2)])
+        .apply(applying(vec![blank_entry(1), blank_entry(2)]))
         .await
         .unwrap();
     let DeltaBatch::Incremental(deltas) = store.deltas_after(Some(1)) else {
@@ -292,15 +305,11 @@ async fn delta_stream_advances_by_log_index_and_snapshot_install_forces_reconcil
     let mut installed = DurableState::new(nodes());
     installed.last_applied = Some(log_id(5));
     let snapshot = serde_json::to_vec(&installed).unwrap();
-    let meta = SnapshotMeta {
+    let meta = BrokerSnapshotMeta {
         last_log_id: Some(log_id(5)),
         last_membership: installed.last_membership.clone(),
-        snapshot_id: "installed-5".into(),
     };
-    store
-        .install_snapshot(&meta, Box::new(snapshot))
-        .await
-        .unwrap();
+    store.install_snapshot(&meta, snapshot).await.unwrap();
     assert!(matches!(
         store.deltas_after(Some(2)),
         DeltaBatch::FullReconciliation
@@ -311,10 +320,10 @@ async fn delta_stream_advances_by_log_index_and_snapshot_install_forces_reconcil
 fn journal_append_size_is_independent_of_retained_history() {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("growth.journal");
-    let first = append_journal(&path, &Vote::new_committed(1, 1)).unwrap();
+    let first = append_journal(&path, &BrokerVote::new_committed(1, 1)).unwrap();
     for term in 2..130 {
-        append_journal(&path, &Vote::new_committed(term, 1)).unwrap();
+        append_journal(&path, &BrokerVote::new_committed(term, 1)).unwrap();
     }
-    let last = append_journal(&path, &Vote::new_committed(130, 1)).unwrap();
+    let last = append_journal(&path, &BrokerVote::new_committed(130, 1)).unwrap();
     assert!(last <= first + 8, "record cost grew with retained history");
 }

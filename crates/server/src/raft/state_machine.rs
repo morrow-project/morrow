@@ -1,10 +1,13 @@
 use super::*;
+use futures_util::Stream;
+use futures_util::StreamExt;
+use openraft::{OptionalSend, storage::EntryResponder};
 
 const MAX_COMMITTED_DELTAS: usize = 4_096;
 
 #[derive(Debug, Clone)]
 pub(crate) struct CommittedDelta {
-    pub(crate) log_id: LogId<u64>,
+    pub(crate) log_id: BrokerLogId,
     pub(crate) command: Option<BrokerCommand>,
     pub(crate) response: BrokerResponse,
 }
@@ -33,14 +36,14 @@ pub(super) struct StateMachineData {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct StoredSnapshot {
-    meta: SnapshotMeta<u64, BasicNode>,
+    meta: BrokerSnapshotMeta,
     data: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum StateRecord {
     Checkpoint(StateMachineData),
-    Apply(Vec<Entry<BrokerRaftConfig>>),
+    Apply(Vec<BrokerEntry>),
 }
 
 impl StateMachineStore {
@@ -100,7 +103,7 @@ impl StateMachineStore {
                     }
                 }
                 StateRecord::Apply(entries) => {
-                    let last_applied = data.state.last_applied;
+                    let last_applied = data.state.last_applied.clone();
                     let _ = apply_entries_after(&mut data.state, entries, last_applied);
                 }
             }
@@ -108,6 +111,7 @@ impl StateMachineStore {
         let applied_index = data
             .state
             .last_applied
+            .as_ref()
             .map_or(0, |log_id| log_id.index.saturating_add(1));
         Ok(Self {
             path,
@@ -172,26 +176,21 @@ impl StateMachineStore {
             .is_some_and(|assignment| assignment.replicas.contains(&node_id))
     }
 
+    /// Runs a state operation on the blocking pool. openraft-0.10 storage methods return
+    /// `io::Error`, so the operation label is folded into the message for diagnostics.
     async fn run_io<T>(
         &self,
+        label: &'static str,
         operation: impl FnOnce(StateMachineStore) -> io::Result<T> + Send + 'static,
-        subject: ErrorSubject<u64>,
-        verb: ErrorVerb,
-    ) -> std::result::Result<T, StorageError<u64>>
+    ) -> io::Result<T>
     where
         T: Send + 'static,
     {
         let store = self.clone();
         tokio::task::spawn_blocking(move || operation(store))
             .await
-            .map_err(|err| {
-                storage_error(
-                    subject.clone(),
-                    verb,
-                    io::Error::other(format!("Raft state worker failed: {err}")),
-                )
-            })?
-            .map_err(|err| storage_error(subject, verb, err))
+            .map_err(|err| io::Error::other(format!("Raft state {label} worker failed: {err}")))?
+            .map_err(|err| io::Error::new(err.kind(), format!("Raft state {label}: {err}")))
     }
 }
 
@@ -201,16 +200,17 @@ fn decode_snapshot(snapshot: &StoredSnapshot) -> Result<DurableState> {
 
 fn apply_entries_after(
     state: &mut DurableState,
-    entries: Vec<Entry<BrokerRaftConfig>>,
-    after: Option<LogId<u64>>,
+    entries: Vec<BrokerEntry>,
+    after: Option<BrokerLogId>,
 ) -> (Vec<BrokerResponse>, Vec<CommittedDelta>) {
     let mut responses = Vec::new();
     let mut deltas = Vec::new();
-    for entry in entries
-        .into_iter()
-        .filter(|entry| after.is_none_or(|last| entry.log_id.index > last.index))
-    {
-        let log_id = entry.log_id;
+    for entry in entries.into_iter().filter(|entry| {
+        after
+            .as_ref()
+            .is_none_or(|last| entry.log_id.index > last.index)
+    }) {
+        let log_id = entry.log_id.clone();
         let command = match &entry.payload {
             EntryPayload::Normal(command) => Some(command.clone()),
             EntryPayload::Blank | EntryPayload::Membership(_) => None,
@@ -226,8 +226,8 @@ fn apply_entries_after(
     (responses, deltas)
 }
 
-fn apply_entry(state: &mut DurableState, entry: Entry<BrokerRaftConfig>) -> BrokerResponse {
-    state.last_applied = Some(entry.log_id);
+fn apply_entry(state: &mut DurableState, entry: BrokerEntry) -> BrokerResponse {
+    state.last_applied = Some(entry.log_id.clone());
     if let Some(membership) = entry.payload.get_membership() {
         state.last_membership = StoredMembership::new(Some(entry.log_id), membership.clone());
         return BrokerResponse::Noop;
@@ -240,144 +240,126 @@ fn apply_entry(state: &mut DurableState, entry: Entry<BrokerRaftConfig>) -> Brok
 }
 
 impl RaftStateMachine<BrokerRaftConfig> for StateMachineStore {
+    type SnapshotData = Vec<u8>;
     type SnapshotBuilder = StateMachineStore;
 
-    async fn applied_state(
-        &mut self,
-    ) -> std::result::Result<
-        (Option<LogId<u64>>, StoredMembership<u64, BasicNode>),
-        StorageError<u64>,
-    > {
+    async fn applied_state(&mut self) -> io::Result<(Option<BrokerLogId>, BrokerStoredMembership)> {
         let data = self.inner.lock().unwrap();
-        Ok((data.state.last_applied, data.state.last_membership.clone()))
+        Ok((
+            data.state.last_applied.clone(),
+            data.state.last_membership.clone(),
+        ))
     }
 
-    async fn apply<I>(
-        &mut self,
-        entries: I,
-    ) -> std::result::Result<Vec<BrokerResponse>, StorageError<u64>>
+    /// Persists the whole batch before the state changes, then answers each responder.
+    ///
+    /// The journal append happens first, so a failed write leaves the in-memory state
+    /// untouched. Responders are sent only after the write succeeds.
+    async fn apply<Strm>(&mut self, mut entries: Strm) -> io::Result<()>
     where
-        I: IntoIterator<Item = Entry<BrokerRaftConfig>> + Send,
-        I::IntoIter: Send,
+        Strm: Stream<Item = io::Result<EntryResponder<BrokerRaftConfig>>> + Unpin + OptionalSend,
     {
-        let entries = entries.into_iter().collect::<Vec<_>>();
-        self.run_io(
-            move |store| {
+        let mut batch = Vec::new();
+        while let Some(item) = entries.next().await {
+            batch.push(item?);
+        }
+        let (entries, responders): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+        let responses = self
+            .run_io("apply", move |store| {
                 let mut data = store.inner.lock().unwrap();
-                let mut next = data.state.clone();
-                let (responses, committed) = apply_entries_after(&mut next, entries.clone(), None);
-                append_journal(&store.path, &StateRecord::Apply(entries))?;
-                data.state = next;
+                append_journal(&store.path, &StateRecord::Apply(entries.clone()))?;
+                let (responses, committed) = apply_entries_after(&mut data.state, entries, None);
                 let mut deltas = store.deltas.lock().unwrap();
                 deltas.extend(committed);
                 while deltas.len() > MAX_COMMITTED_DELTAS {
                     deltas.pop_front();
                 }
-                if let Some(last_applied) = data.state.last_applied {
+                if let Some(last_applied) = data.state.last_applied.as_ref() {
                     store
                         .applied_index
                         .store(last_applied.index.saturating_add(1), Ordering::Release);
                 }
                 Ok(responses)
-            },
-            ErrorSubject::StateMachine,
-            ErrorVerb::Write,
-        )
-        .await
+            })
+            .await?;
+        for (responder, response) in responders.into_iter().zip(responses) {
+            if let Some(responder) = responder {
+                responder.send(response);
+            }
+        }
+        Ok(())
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
         self.clone()
     }
 
-    async fn begin_receiving_snapshot(
-        &mut self,
-    ) -> std::result::Result<Box<Vec<u8>>, StorageError<u64>> {
-        Ok(Box::new(Vec::new()))
-    }
-
     async fn install_snapshot(
         &mut self,
-        meta: &SnapshotMeta<u64, BasicNode>,
-        snapshot: Box<Vec<u8>>,
-    ) -> std::result::Result<(), StorageError<u64>> {
-        let state: DurableState = serde_json::from_slice(&snapshot).map_err(|err| {
-            storage_error(ErrorSubject::Snapshot(None), ErrorVerb::Read, json_io(err))
-        })?;
+        meta: &BrokerSnapshotMeta,
+        snapshot: Vec<u8>,
+    ) -> io::Result<()> {
+        let state: DurableState = serde_json::from_slice(&snapshot).map_err(json_io)?;
         let stored = StoredSnapshot {
             meta: meta.clone(),
-            data: *snapshot,
+            data: snapshot,
         };
-        self.run_io(
-            move |store| {
-                let mut data = store.inner.lock().unwrap();
-                write_json_atomically(&store.snapshot_path, &stored)?;
-                rewrite_journal::<StateRecord>(&store.path, &[])?;
-                data.state = state;
-                data.snapshot = Some(stored);
-                store.deltas.lock().unwrap().clear();
-                store.applied_index.store(
-                    data.state
-                        .last_applied
-                        .map_or(0, |log_id| log_id.index.saturating_add(1)),
-                    Ordering::Release,
-                );
-                Ok(())
-            },
-            ErrorSubject::Snapshot(None),
-            ErrorVerb::Write,
-        )
+        self.run_io("snapshot install", move |store| {
+            let mut data = store.inner.lock().unwrap();
+            write_json_atomically(&store.snapshot_path, &stored)?;
+            rewrite_journal::<StateRecord>(&store.path, &[])?;
+            data.state = state;
+            data.snapshot = Some(stored);
+            store.deltas.lock().unwrap().clear();
+            store.applied_index.store(
+                data.state
+                    .last_applied
+                    .as_ref()
+                    .map_or(0, |log_id| log_id.index.saturating_add(1)),
+                Ordering::Release,
+            );
+            Ok(())
+        })
         .await
     }
 
-    async fn get_current_snapshot(
-        &mut self,
-    ) -> std::result::Result<Option<Snapshot<BrokerRaftConfig>>, StorageError<u64>> {
+    async fn get_current_snapshot(&mut self) -> io::Result<Option<BrokerSnapshot>> {
         Ok(self
             .inner
             .lock()
             .unwrap()
             .snapshot
             .as_ref()
-            .map(|snapshot| Snapshot {
+            .map(|snapshot| BrokerSnapshot {
                 meta: snapshot.meta.clone(),
-                snapshot: Box::new(snapshot.data.clone()),
+                snapshot: snapshot.data.clone(),
             }))
     }
 }
 
 impl RaftSnapshotBuilder<BrokerRaftConfig> for StateMachineStore {
-    async fn build_snapshot(
-        &mut self,
-    ) -> std::result::Result<Snapshot<BrokerRaftConfig>, StorageError<u64>> {
-        self.run_io(
-            move |store| {
-                let mut data = store.inner.lock().unwrap();
-                let snapshot_data = serde_json::to_vec(&data.state).map_err(json_io)?;
-                let last_applied = data.state.last_applied;
-                let meta = SnapshotMeta {
-                    last_log_id: last_applied,
-                    last_membership: data.state.last_membership.clone(),
-                    snapshot_id: last_applied.map_or_else(
-                        || "empty".to_string(),
-                        |log_id| format!("{}-{}", log_id.leader_id, log_id.index),
-                    ),
-                };
-                let stored = StoredSnapshot {
-                    meta: meta.clone(),
-                    data: snapshot_data.clone(),
-                };
-                write_json_atomically(&store.snapshot_path, &stored)?;
-                rewrite_journal::<StateRecord>(&store.path, &[])?;
-                data.snapshot = Some(stored);
-                Ok(Snapshot {
-                    meta,
-                    snapshot: Box::new(snapshot_data),
-                })
-            },
-            ErrorSubject::Snapshot(None),
-            ErrorVerb::Write,
-        )
+    type SnapshotData = Vec<u8>;
+
+    async fn build_snapshot(&mut self) -> io::Result<BrokerSnapshot> {
+        self.run_io("snapshot build", move |store| {
+            let mut data = store.inner.lock().unwrap();
+            let snapshot_data = serde_json::to_vec(&data.state).map_err(json_io)?;
+            let meta = BrokerSnapshotMeta {
+                last_log_id: data.state.last_applied.clone(),
+                last_membership: data.state.last_membership.clone(),
+            };
+            let stored = StoredSnapshot {
+                meta: meta.clone(),
+                data: snapshot_data.clone(),
+            };
+            write_json_atomically(&store.snapshot_path, &stored)?;
+            rewrite_journal::<StateRecord>(&store.path, &[])?;
+            data.snapshot = Some(stored);
+            Ok(BrokerSnapshot {
+                meta,
+                snapshot: snapshot_data,
+            })
+        })
         .await
     }
 }

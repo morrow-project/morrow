@@ -11,10 +11,10 @@ pub struct LogStore {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct LogStoreData {
-    pub(super) vote: Option<Vote<u64>>,
-    pub(super) committed: Option<LogId<u64>>,
-    pub(super) last_purged_log_id: Option<LogId<u64>>,
-    pub(super) logs: BTreeMap<u64, Entry<BrokerRaftConfig>>,
+    pub(super) vote: Option<BrokerVote>,
+    pub(super) committed: Option<BrokerLogId>,
+    pub(super) last_purged_log_id: Option<BrokerLogId>,
+    pub(super) logs: BTreeMap<u64, BrokerEntry>,
     #[serde(skip)]
     pub(super) journal_records: u64,
     #[serde(skip)]
@@ -24,11 +24,15 @@ pub(super) struct LogStoreData {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum LogRecord {
     Checkpoint(LogStoreData),
-    Vote(Vote<u64>),
-    Committed(Option<LogId<u64>>),
-    Append(Vec<Entry<BrokerRaftConfig>>),
-    Truncate(LogId<u64>),
-    Purge(LogId<u64>),
+    Vote(BrokerVote),
+    Committed(Option<BrokerLogId>),
+    Append(Vec<BrokerEntry>),
+    /// Written by openraft-0.9: removes the entries at and after this id.
+    Truncate(BrokerLogId),
+    Purge(BrokerLogId),
+    /// Written by openraft-0.10 (`truncate_after`): keeps the entries through this id, and
+    /// clears the log when the id is `None`. Appended last so older journals still decode.
+    TruncateAfter(Option<BrokerLogId>),
 }
 
 impl LogStore {
@@ -67,26 +71,21 @@ impl LogStore {
         Ok(())
     }
 
+    /// Runs a journal operation on the blocking pool. openraft-0.10 storage methods return
+    /// `io::Error`, so the operation label is folded into the message for diagnostics.
     async fn run_io<T>(
         &self,
+        label: &'static str,
         operation: impl FnOnce(LogStore) -> io::Result<T> + Send + 'static,
-        subject: ErrorSubject<u64>,
-        verb: ErrorVerb,
-    ) -> std::result::Result<T, StorageError<u64>>
+    ) -> io::Result<T>
     where
         T: Send + 'static,
     {
         let store = self.clone();
         tokio::task::spawn_blocking(move || operation(store))
             .await
-            .map_err(|err| {
-                storage_error(
-                    subject.clone(),
-                    verb,
-                    io::Error::other(format!("Raft storage worker failed: {err}")),
-                )
-            })?
-            .map_err(|err| storage_error(subject, verb, err))
+            .map_err(|err| io::Error::other(format!("Raft log {label} worker failed: {err}")))?
+            .map_err(|err| io::Error::new(err.kind(), format!("Raft log {label}: {err}")))
     }
 }
 
@@ -103,6 +102,10 @@ fn apply_record(data: &mut LogStoreData, record: LogRecord) {
         LogRecord::Truncate(log_id) => {
             data.logs.split_off(&log_id.index);
         }
+        LogRecord::TruncateAfter(Some(log_id)) => {
+            data.logs.split_off(&log_id.index.saturating_add(1));
+        }
+        LogRecord::TruncateAfter(None) => data.logs.clear(),
         LogRecord::Purge(log_id) => {
             data.logs = data.logs.split_off(&log_id.index.saturating_add(1));
             data.last_purged_log_id = Some(log_id);
@@ -114,7 +117,7 @@ impl RaftLogReader<BrokerRaftConfig> for LogStore {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + fmt::Debug + Send>(
         &mut self,
         range: RB,
-    ) -> std::result::Result<Vec<Entry<BrokerRaftConfig>>, StorageError<u64>> {
+    ) -> io::Result<Vec<BrokerEntry>> {
         let data = self.inner.lock().unwrap();
         Ok(data
             .logs
@@ -122,23 +125,25 @@ impl RaftLogReader<BrokerRaftConfig> for LogStore {
             .map(|(_, entry)| entry.clone())
             .collect())
     }
+
+    async fn read_vote(&mut self) -> io::Result<Option<BrokerVote>> {
+        Ok(self.inner.lock().unwrap().vote.clone())
+    }
 }
 
 impl RaftLogStorage<BrokerRaftConfig> for LogStore {
     type LogReader = LogStore;
 
-    async fn get_log_state(
-        &mut self,
-    ) -> std::result::Result<LogState<BrokerRaftConfig>, StorageError<u64>> {
+    async fn get_log_state(&mut self) -> io::Result<LogState<BrokerRaftConfig>> {
         let data = self.inner.lock().unwrap();
         let last_log_id = data
             .logs
             .values()
             .next_back()
-            .map(|entry| entry.log_id)
-            .or(data.last_purged_log_id);
+            .map(|entry| entry.log_id.clone())
+            .or_else(|| data.last_purged_log_id.clone());
         Ok(LogState {
-            last_purged_log_id: data.last_purged_log_id,
+            last_purged_log_id: data.last_purged_log_id.clone(),
             last_log_id,
         })
     }
@@ -147,92 +152,63 @@ impl RaftLogStorage<BrokerRaftConfig> for LogStore {
         self.clone()
     }
 
-    async fn save_vote(&mut self, vote: &Vote<u64>) -> std::result::Result<(), StorageError<u64>> {
-        let vote = *vote;
-        self.run_io(
-            move |store| {
-                let mut data = store.inner.lock().unwrap();
-                store.commit_record(&mut data, LogRecord::Vote(vote))
-            },
-            ErrorSubject::Vote,
-            ErrorVerb::Write,
-        )
+    async fn save_vote(&mut self, vote: &BrokerVote) -> io::Result<()> {
+        let vote = vote.clone();
+        self.run_io("vote write", move |store| {
+            let mut data = store.inner.lock().unwrap();
+            store.commit_record(&mut data, LogRecord::Vote(vote))
+        })
         .await
     }
 
-    async fn read_vote(&mut self) -> std::result::Result<Option<Vote<u64>>, StorageError<u64>> {
-        Ok(self.inner.lock().unwrap().vote)
-    }
-
-    async fn save_committed(
-        &mut self,
-        committed: Option<LogId<u64>>,
-    ) -> std::result::Result<(), StorageError<u64>> {
-        self.run_io(
-            move |store| {
-                let mut data = store.inner.lock().unwrap();
-                store.commit_record(&mut data, LogRecord::Committed(committed))
-            },
-            ErrorSubject::Logs,
-            ErrorVerb::Write,
-        )
+    async fn save_committed(&mut self, committed: Option<BrokerLogId>) -> io::Result<()> {
+        self.run_io("committed write", move |store| {
+            let mut data = store.inner.lock().unwrap();
+            store.commit_record(&mut data, LogRecord::Committed(committed))
+        })
         .await
     }
 
-    async fn read_committed(
-        &mut self,
-    ) -> std::result::Result<Option<LogId<u64>>, StorageError<u64>> {
-        Ok(self.inner.lock().unwrap().committed)
+    async fn read_committed(&mut self) -> io::Result<Option<BrokerLogId>> {
+        Ok(self.inner.lock().unwrap().committed.clone())
     }
 
     async fn append<I>(
         &mut self,
         entries: I,
-        callback: LogFlushed<BrokerRaftConfig>,
-    ) -> std::result::Result<(), StorageError<u64>>
+        callback: IOFlushed<BrokerRaftConfig>,
+    ) -> io::Result<()>
     where
-        I: IntoIterator<Item = Entry<BrokerRaftConfig>> + Send,
+        I: IntoIterator<Item = BrokerEntry> + Send,
         I::IntoIter: Send,
     {
         let entries = entries.into_iter().collect::<Vec<_>>();
         let result = self
-            .run_io(
-                move |store| {
-                    let mut data = store.inner.lock().unwrap();
-                    store.commit_record(&mut data, LogRecord::Append(entries))
-                },
-                ErrorSubject::Logs,
-                ErrorVerb::Write,
-            )
+            .run_io("append", move |store| {
+                let mut data = store.inner.lock().unwrap();
+                store.commit_record(&mut data, LogRecord::Append(entries))
+            })
             .await;
         match &result {
-            Ok(()) => callback.log_io_completed(Ok(())),
-            Err(err) => callback.log_io_completed(Err(io::Error::other(err.to_string()))),
+            Ok(()) => callback.io_completed(Ok(())),
+            Err(err) => callback.io_completed(Err(io::Error::new(err.kind(), err.to_string()))),
         }
         result
     }
 
-    async fn truncate(&mut self, log_id: LogId<u64>) -> std::result::Result<(), StorageError<u64>> {
-        self.run_io(
-            move |store| {
-                let mut data = store.inner.lock().unwrap();
-                store.commit_record(&mut data, LogRecord::Truncate(log_id))
-            },
-            ErrorSubject::Log(log_id),
-            ErrorVerb::Delete,
-        )
+    async fn truncate_after(&mut self, last_log_id: Option<BrokerLogId>) -> io::Result<()> {
+        self.run_io("truncate", move |store| {
+            let mut data = store.inner.lock().unwrap();
+            store.commit_record(&mut data, LogRecord::TruncateAfter(last_log_id))
+        })
         .await
     }
 
-    async fn purge(&mut self, log_id: LogId<u64>) -> std::result::Result<(), StorageError<u64>> {
-        self.run_io(
-            move |store| {
-                let mut data = store.inner.lock().unwrap();
-                store.commit_record(&mut data, LogRecord::Purge(log_id))
-            },
-            ErrorSubject::Log(log_id),
-            ErrorVerb::Delete,
-        )
+    async fn purge(&mut self, log_id: BrokerLogId) -> io::Result<()> {
+        self.run_io("purge", move |store| {
+            let mut data = store.inner.lock().unwrap();
+            store.commit_record(&mut data, LogRecord::Purge(log_id))
+        })
         .await
     }
 }
