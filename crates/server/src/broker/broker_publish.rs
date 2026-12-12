@@ -791,7 +791,7 @@ impl Morrow {
             inner.cleanup_acked_messages();
         }
         drop(inner);
-        self.wal.flush_due().await?;
+        self.wal.kick_flush_due();
         if valid {
             self.metrics
                 .acknowledgements_total
@@ -871,7 +871,7 @@ impl Morrow {
         .instrument(span)
         .await?;
         self.redelivery_notify.notify_one();
-        self.wal.flush_due().await?;
+        self.wal.kick_flush_due();
 
         self.metrics
             .delivery_attempts_total

@@ -1,5 +1,6 @@
 use super::super::*;
 use super::WalRuntime;
+use super::command::Reply;
 
 pub(super) struct FlushCoordinator {
     pub(super) state: tokio::sync::Mutex<FlushState>,
@@ -11,21 +12,26 @@ pub(super) struct FlushState {
 }
 
 impl WalRuntime {
-    pub(in crate::broker) async fn flush_due(&self) -> Result<()> {
-        if !self.sync_clock.sync_due() {
-            return Ok(());
+    /// Start a periodic fsync if one is due, without waiting for it. Hot paths
+    /// use this: an acknowledgement never depends on the periodic sync, and waiting
+    /// for it would add an fsync to the publish's latency.
+    ///
+    /// The kick is best-effort. When the WAL queue is full it is dropped rather
+    /// than parked on a blocking thread: a full queue means the WAL thread is busy,
+    /// and the next ack or the maintenance tick will ask again. A failed sync is
+    /// reported through `sync_failed`, not to the caller.
+    pub(in crate::broker) fn kick_flush_due(&self) {
+        if !self.sync_clock.sync_due() || self.sync_queue.busy() {
+            return;
         }
-        let runtime = self.clone();
-        tokio::task::spawn_blocking(move || runtime.request(WalCommand::FlushDue))
-            .await
-            .map_err(|err| BrokerError::with_source("WAL worker join failed", err))?
+        let (reply, _outcome) = tokio::sync::oneshot::channel();
+        let _ = self
+            .sender
+            .try_send(WalCommand::FlushDue(Reply::Async(reply)));
     }
 
     pub(in crate::broker) async fn flush(&self) -> Result<()> {
-        let runtime = self.clone();
-        tokio::task::spawn_blocking(move || runtime.request(WalCommand::Flush))
-            .await
-            .map_err(|err| BrokerError::with_source("WAL worker join failed", err))?
+        self.request_async(WalCommand::Flush).await
     }
 
     /// Join concurrent durability requests into one WAL barrier. The first

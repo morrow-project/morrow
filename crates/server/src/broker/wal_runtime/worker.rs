@@ -4,13 +4,16 @@ use super::super::wal_append_batch::{
 use super::super::wal_sync_clock::SyncClock;
 use super::super::*;
 use super::command::*;
+use super::fsync;
 use std::sync::mpsc;
 
 pub(super) fn wal_worker(
     mut wal: Wal,
     receiver: mpsc::Receiver<WalCommand>,
     sync_clock: Arc<SyncClock>,
+    sync_queue: std::sync::Arc<fsync::SyncQueue>,
 ) {
+    let _close_fsync_queue = fsync::CloseOnDrop(sync_queue.clone());
     let mut pending = None;
     loop {
         let command = match pending.take() {
@@ -136,10 +139,14 @@ pub(super) fn wal_worker(
                 let _ = response.send(wal.append_group_state(&group, &record));
             }
             WalCommand::FlushDue(response) => {
-                let _ = response.send(wal.flush_due());
+                if sync_clock.sync_due() && !sync_queue.busy() {
+                    dispatch_sync(&mut wal, &sync_queue, response);
+                } else {
+                    response.send(Ok(()));
+                }
             }
             WalCommand::Flush(response) => {
-                let _ = response.send(wal.flush());
+                dispatch_sync(&mut wal, &sync_queue, response);
             }
             WalCommand::Checkpoint {
                 messages,
@@ -165,6 +172,17 @@ pub(super) fn wal_worker(
                 let _ = response.send(Ok(wal.status(retained_message_count, consumer_count)));
             }
         }
+        // Rotation and checkpoints sync on this thread. Report them so the clock
+        // does not call a periodic sync due right after one.
         sync_clock.record_sync(wal.last_sync_instant());
+    }
+}
+
+/// Ask for an fsync of the active segment. The reply is sent once a sync that
+/// covers this request has completed.
+fn dispatch_sync(wal: &mut Wal, sync_queue: &fsync::SyncQueue, reply: Reply<()>) {
+    match wal.begin_sync() {
+        Ok(file) => sync_queue.request(file, reply),
+        Err(error) => reply.send(Err(error)),
     }
 }

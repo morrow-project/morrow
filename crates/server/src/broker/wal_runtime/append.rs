@@ -10,9 +10,7 @@ impl WalRuntime {
         &self,
         record: &PartitionAppendRecord,
     ) -> Result<()> {
-        self.request(|response| {
-            WalCommand::PartitionAppend(record.clone(), PartitionReply::Blocking(response))
-        })
+        self.request(|response| WalCommand::PartitionAppend(record.clone(), response))
     }
 
     /// Queue a partition reference without waiting for its outcome. Call it from
@@ -24,10 +22,7 @@ impl WalRuntime {
     ) -> Result<tokio::sync::oneshot::Receiver<Result<()>>> {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         self.sender
-            .send(WalCommand::PartitionAppend(
-                record,
-                PartitionReply::Async(reply),
-            ))
+            .send(WalCommand::PartitionAppend(record, Reply::Async(reply)))
             .map_err(|_| BrokerError::msg("WAL worker stopped"))?;
         Ok(receiver)
     }

@@ -1360,7 +1360,7 @@ impl Morrow {
         };
         let (status, reason) = if self.shutting_down.load(Ordering::Acquire) {
             ("degraded", Some("shutting_down"))
-        } else if self.storage_failure.load(Ordering::Relaxed) {
+        } else if self.storage_failure.load(Ordering::Relaxed) || self.wal.sync_failed() {
             ("degraded", Some("storage_failure"))
         } else if self.audit_failure.load(Ordering::Relaxed) {
             ("degraded", Some("audit_failure"))

@@ -576,7 +576,7 @@ impl Morrow {
                         cursors,
                     })?;
                 }
-                self.wal.flush_due().await?;
+                self.wal.kick_flush_due();
                 let mut inner = self.inner.lock().await;
                 let consumer = inner.upsert_consumer(record, &self.config.streams);
                 consumer.members.insert(

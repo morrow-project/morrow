@@ -1,4 +1,4 @@
-use super::wal_runtime::{PartitionReply, WalCommand};
+use super::wal_runtime::{Reply, WalCommand};
 use super::*;
 use std::sync::OnceLock;
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
@@ -12,7 +12,7 @@ const PARTITION_APPEND_BATCH_DELAY_ENV: &str = "MORROW_WAL_PARTITION_APPEND_BATC
 /// Partition appends collected by the WAL worker for one physical write.
 pub(super) struct PartitionAppendBatch {
     pub(super) records: Vec<PartitionAppendRecord>,
-    pub(super) responses: Vec<PartitionReply>,
+    pub(super) responses: Vec<Reply<()>>,
     /// First queued command that did not join the batch. The worker handles it next.
     pub(super) pending: Option<WalCommand>,
 }
@@ -25,7 +25,7 @@ pub(super) struct PartitionAppendBatch {
 /// more records.
 pub(super) fn collect_partition_append_batch(
     record: PartitionAppendRecord,
-    response: PartitionReply,
+    response: Reply<()>,
     receiver: &mpsc::Receiver<WalCommand>,
 ) -> PartitionAppendBatch {
     let partition = (record.stream.clone(), record.partition);

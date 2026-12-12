@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 ///
 /// Callers check it before sending a `FlushDue` request, so the common case of
 /// "no fsync due yet" costs no WAL thread round trip. The copy is only updated
-/// by the WAL worker and can lag behind it. A lagging copy makes the check too
+/// by the WAL and fsync threads and can lag behind it. A lagging copy makes the check too
 /// eager, which sends an extra no-op request, but it never hides a due fsync.
 pub(super) struct SyncClock {
     base: Instant,
@@ -24,7 +24,9 @@ impl SyncClock {
 
     pub(super) fn record_sync(&self, last_sync: Instant) {
         let offset = last_sync.saturating_duration_since(self.base).as_nanos() as u64;
-        self.last_sync_offset_ns.store(offset, Ordering::Release);
+        // Never move backwards: the WAL thread and the fsync thread both report
+        // syncs, and a late report of an older one must not hide a newer one.
+        self.last_sync_offset_ns.fetch_max(offset, Ordering::AcqRel);
     }
 
     pub(super) fn sync_due(&self) -> bool {

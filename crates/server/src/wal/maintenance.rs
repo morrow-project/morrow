@@ -16,6 +16,18 @@ impl Wal {
         self.fsync_interval
     }
 
+    /// Issue a sync of the active segment without performing it. Returns a handle
+    /// to sync on another thread. The sync covers every write made before this
+    /// call. Writes made after it are not covered and need a later sync.
+    pub(crate) fn begin_sync(&mut self) -> Result<File> {
+        let handle = self
+            .file
+            .try_clone()
+            .with_context(|| format!("cloning {} for fsync", self.active_path.display()))?;
+        self.metrics.flushes = self.metrics.flushes.saturating_add(1);
+        Ok(handle)
+    }
+
     pub fn flush(&mut self) -> Result<()> {
         let started = Instant::now();
         self.file
