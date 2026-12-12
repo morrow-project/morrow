@@ -1,5 +1,13 @@
 use super::*;
 use openraft::async_runtime::{Instant as _, watch::WatchReceiver as _};
+mod broker_control;
+mod metadata;
+mod placement;
+
+pub(super) use placement::data_node_ids_for_role;
+#[cfg(test)]
+pub(super) use placement::initial_partition_leader;
+pub(crate) use placement::initial_partition_replicas;
 
 #[derive(Clone)]
 pub struct RaftRuntime {
@@ -45,58 +53,6 @@ impl RaftRuntime {
         &self,
     ) -> crate::raft::partition_runtime::PartitionIngressMetricsSnapshot {
         self.partition_ingress_metrics.snapshot()
-    }
-
-    pub(crate) async fn register_with_controller(
-        &self,
-        controller_id: u64,
-        registration: protocol::broker_control::BrokerRegistration,
-    ) -> Result<protocol::broker_control::RegistrationAccepted> {
-        let response = self
-            .data_client(controller_id)
-            .await?
-            .broker_control(protocol::broker_control::BrokerControlFrame::Register(
-                registration,
-            ))
-            .await?;
-        match response {
-            protocol::broker_control::BrokerControlFrame::RegisterAccepted(accepted) => {
-                Ok(accepted)
-            }
-            protocol::broker_control::BrokerControlFrame::Error(error) => {
-                Err(BrokerError::msg(format!(
-                    "broker registration rejected ({}): {}",
-                    error.code, error.message
-                )))
-            }
-            _ => Err(BrokerError::msg("unexpected broker registration response")),
-        }
-    }
-
-    pub(crate) async fn heartbeat_with_controller(
-        &self,
-        controller_id: u64,
-        heartbeat: protocol::broker_control::BrokerHeartbeat,
-    ) -> Result<protocol::broker_control::HeartbeatAccepted> {
-        match self
-            .data_client(controller_id)
-            .await?
-            .broker_control(protocol::broker_control::BrokerControlFrame::Heartbeat(
-                heartbeat,
-            ))
-            .await?
-        {
-            protocol::broker_control::BrokerControlFrame::HeartbeatAccepted(accepted) => {
-                Ok(accepted)
-            }
-            protocol::broker_control::BrokerControlFrame::Error(error) => {
-                Err(BrokerError::msg(format!(
-                    "broker heartbeat rejected ({}): {}",
-                    error.code, error.message
-                )))
-            }
-            _ => Err(BrokerError::msg("unexpected heartbeat response")),
-        }
     }
 
     pub(crate) async fn open(
@@ -440,116 +396,6 @@ impl RaftRuntime {
             .enforce_retention(&self.configured_streams, now_ms)
     }
 
-    async fn ensure_metadata_bootstrap(&self) -> Result<()> {
-        let metadata = self.state_machine.durable_state();
-        if !metadata.stream_definitions.is_empty() {
-            return self.validate_metadata_configuration(&metadata);
-        }
-        let replica_order = self.data_node_ids.iter().copied().collect::<Vec<_>>();
-        crate::broker_ensure!(
-            !replica_order.is_empty(),
-            "metadata bootstrap requires at least one data broker"
-        );
-        let mut assignments = HashMap::new();
-        for stream in &self.configured_streams {
-            for partition in 0..stream.partitions {
-                let replica_count = usize::try_from(stream.storage.replicas)
-                    .unwrap_or(replica_order.len())
-                    .min(replica_order.len())
-                    .max(1);
-                let selected = initial_partition_replicas(
-                    stream.name.as_str(),
-                    partition,
-                    &replica_order,
-                    replica_count,
-                );
-                let replicas = selected.iter().copied().collect::<BTreeSet<_>>();
-                let leader_id = if self.role == crate::config::ClusterRole::Combined
-                    && selected.contains(&self.node_id)
-                {
-                    self.node_id
-                } else {
-                    selected[0]
-                };
-                let active_count = usize::try_from(stream.storage.min_ack_replicas)
-                    .unwrap_or(replica_count)
-                    .min(replica_count)
-                    .max(1);
-                let active_commit_set = std::iter::once(leader_id)
-                    .chain(
-                        replicas
-                            .iter()
-                            .copied()
-                            .filter(move |node| *node != leader_id),
-                    )
-                    .take(active_count)
-                    .collect();
-                assignments.insert(
-                    partition_key(stream.name.as_str(), partition),
-                    PartitionAssignmentMetadata {
-                        replicas: replicas.clone(),
-                        active_commit_set,
-                        replica_set_generation: 1,
-                        phase: PartitionReconfigurationPhase::Stable,
-                        leader_id,
-                        leader_epoch: 1,
-                    },
-                );
-            }
-        }
-        let response = self
-            .client_write(BrokerCommand::MetadataBootstrap {
-                streams: self.configured_streams.clone(),
-                assignments,
-                security_references: self.security_references.clone(),
-                feature_gates: [
-                    "pull-consumers-v2".to_string(),
-                    "controller-directed-replication-v1".to_string(),
-                    "partition-local-commit-v1".to_string(),
-                ]
-                .into_iter()
-                .collect(),
-            })
-            .await?;
-        crate::broker_ensure!(
-            matches!(
-                response,
-                BrokerResponse::MetadataBootstrap | BrokerResponse::Noop
-            ),
-            "metadata bootstrap rejected"
-        );
-        self.validate_metadata_configuration(&self.state_machine.durable_state())
-    }
-
-    pub async fn ensure_metadata_ready(&self) -> Result<()> {
-        crate::broker_ensure!(
-            self.raft.current_leader().await == Some(self.node_id),
-            "not metadata leader"
-        );
-        self.ensure_metadata_bootstrap().await?;
-        Ok(())
-    }
-
-    fn validate_metadata_configuration(&self, metadata: &DurableState) -> Result<()> {
-        crate::broker_ensure!(
-            metadata.stream_definitions.len() == self.configured_streams.len()
-                && self.configured_streams.iter().all(|stream| {
-                    metadata.stream_definitions.get(stream.name.as_str()) == Some(stream)
-                }),
-            "local stream configuration differs from metadata consensus"
-        );
-        crate::broker_ensure!(
-            metadata.partition_assignments.values().all(|assignment| {
-                assignment
-                    .replicas
-                    .iter()
-                    .all(|node| self.nodes.contains_key(node))
-            }),
-            "partition assignment references an unknown broker"
-        );
-        Ok(())
-    }
-
     pub async fn is_leader(&self) -> bool {
         self.raft.current_leader().await == Some(self.node_id)
     }
@@ -595,66 +441,6 @@ impl RaftRuntime {
     pub fn node_id(&self) -> u64 {
         self.node_id
     }
-}
-
-pub(super) fn initial_partition_leader(replica_order: &[u64], partition: u32) -> u64 {
-    replica_order[partition as usize % replica_order.len()]
-}
-
-/// Select a stable, bounded replica set for a partition. Rendezvous ordering
-/// avoids shifting every existing partition when a broker is added, while the
-/// deterministic node-id tie-break keeps bootstrap and restart decisions equal.
-pub(crate) fn initial_partition_replicas(
-    stream: &str,
-    partition: u32,
-    data_nodes: &[u64],
-    replica_count: usize,
-) -> Vec<u64> {
-    let count = replica_count.min(data_nodes.len()).max(1);
-    let mut scored = data_nodes
-        .iter()
-        .copied()
-        .map(|node_id| (rendezvous_score(stream, partition, node_id), node_id))
-        .collect::<Vec<_>>();
-    scored.sort_by(|(left_score, left_node), (right_score, right_node)| {
-        right_score
-            .cmp(left_score)
-            .then_with(|| left_node.cmp(right_node))
-    });
-    scored
-        .into_iter()
-        .take(count)
-        .map(|(_, node)| node)
-        .collect()
-}
-
-fn rendezvous_score(stream: &str, partition: u32, node_id: u64) -> u64 {
-    let mut hash = 0xcbf29ce484222325_u64;
-    for byte in stream
-        .as_bytes()
-        .iter()
-        .copied()
-        .chain(partition.to_be_bytes())
-        .chain(node_id.to_be_bytes())
-    {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
-}
-
-pub(super) fn data_node_ids_for_role(
-    role: crate::config::ClusterRole,
-    controller_voters: &[u64],
-    node_ids: impl IntoIterator<Item = u64>,
-) -> BTreeSet<u64> {
-    node_ids
-        .into_iter()
-        .filter(|node_id| {
-            matches!(role, crate::config::ClusterRole::Combined)
-                || !controller_voters.contains(node_id)
-        })
-        .collect()
 }
 
 pub(super) async fn load_partition_delta(
