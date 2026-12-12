@@ -21,8 +21,6 @@ impl Morrow {
             if let Err(err) = self.expire_and_redeliver().await {
                 self.storage_failure.store(true, Ordering::Relaxed);
                 error!(error = ?err, "redelivery error");
-            } else {
-                self.storage_failure.store(false, Ordering::Relaxed);
             }
         }
     }
@@ -33,18 +31,46 @@ impl Morrow {
             group.expire(now);
         });
         if let Some(cluster) = self.cluster_runtime().await {
-            cluster.enforce_retention(now)?;
+            self.acquire_retention_work().await;
+            let result = cluster.enforce_retention(now);
+            self.release_retention_work().await;
+            result?;
             self.sync_cluster_deltas(&cluster).await?;
         }
-        let (expired, dead_letter_writes) = {
+        let (expired, dead_letter_writes, released) = {
             let _storage_operation = self.storage_gate.read().await;
             let mut inner = self.inner.lock().await;
             inner.activate_due_scheduled(now, MAX_EXPIRED_LEASES_PER_TICK);
-            inner.enforce_stream_retention(&self.partition_logs, &self.config.streams, now)?;
+            let tenants = self.config.tenant_quotas.keys().cloned().collect();
+            drop(inner);
+            let changes = self
+                .partition_logs
+                .retention_changes(self.config.streams.definitions(), now);
+            for change in &changes {
+                self.partition_logs.advance_retention(change)?;
+            }
+            self.acquire_retention_work().await;
+            let mut inner = self.inner.lock().await;
+            let released = inner.apply_retention_changes(&changes, &tenants);
+            self.release_retention_work().await;
+            let released = released?;
             let before = inner.dead_letters.len();
             let expired = inner.expire_due_leases(now, MAX_EXPIRED_LEASES_PER_TICK)?;
-            (expired, inner.dead_letters.len().saturating_sub(before))
+            (
+                expired,
+                inner.dead_letters.len().saturating_sub(before),
+                released,
+            )
         };
+        for (tenant, bytes) in released {
+            self.tenant_quotas.release(
+                &tenant,
+                crate::quota::TenantQuotaUsage {
+                    disk_bytes: bytes,
+                    ..Default::default()
+                },
+            );
+        }
         self.metrics
             .dead_letter_writes_total
             .fetch_add(dead_letter_writes as u64, Ordering::Relaxed);

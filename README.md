@@ -3,6 +3,11 @@
 Morrow is a WAL-backed message broker with a native text protocol, durable
 consumers, request/reply inboxes, and optional clustered durability.
 
+Morrow is inspired by several years of using Kafka and NATS. Both projects
+have excellent communities, and their ideas have strongly influenced Morrow's
+design. Morrow listens on port `4222` by default, like NATS, because NATS is a
+particular personal favourite.
+
 The repository provides three user-facing binaries:
 
 - `morrow-server`: broker runtime.
@@ -88,8 +93,12 @@ Read the complete wire reference in
 ## Documentation
 
 - [Building and testing](docs/building.md)
+- [Benchmarking](docs/benchmarking.md)
+- [WebSocket client](clients/morrow-ws/README.md)
 - [Contributing](docs/contributing.md)
 - [Operations and deployment](docs/operations.md)
+- [Service SLOs and error budgets](docs/service-slos.md)
+- [Prometheus alert rules](docs/prometheus-alerts.md)
 - [Dynamic consumer groups](docs/consumer-groups.md)
 - [Server architecture](crates/server/ARCHITECTURE.md)
 - [Protocol crate](crates/protocol/README.md)

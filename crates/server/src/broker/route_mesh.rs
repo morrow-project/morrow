@@ -66,14 +66,11 @@ impl RouteMesh {
         }))
     }
 
-    pub(super) async fn start(&self, broker: Morrow) -> Result<()> {
-        let (listen, reconnect_ms) = {
+    pub(super) async fn start(&self, broker: Morrow, listener: TcpListener) -> Result<()> {
+        let reconnect_ms = {
             let state = self.inner.lock().await;
-            (state.route_listen, state.reconnect_ms)
+            state.reconnect_ms
         };
-        let listener = TcpListener::bind(listen)
-            .await
-            .with_context(|| format!("binding route listener {listen}"))?;
         let accept_mesh = self.clone();
         let accept_broker = broker.clone();
         let accept_auth_token = self.auth_token.clone();
@@ -416,6 +413,7 @@ impl RouteMesh {
         payload: &[u8],
     ) {
         let _span = tracing::info_span!("morrow.route.forward", payload_bytes = payload.len());
+        let payload = Arc::new(payload.to_vec());
         let targets = {
             let state = self.inner.lock().await;
             state
@@ -426,13 +424,11 @@ impl RouteMesh {
                 .collect::<Vec<_>>()
         };
         for sender in targets {
-            let _ = sender
-                .send(RouteFrame::Publish {
-                    subject: subject.to_string(),
-                    reply_to: reply_to.map(str::to_string),
-                    payload: payload.to_vec(),
-                })
-                .await;
+            let _ = sender.try_send(RouteFrame::Publish {
+                subject: subject.to_string(),
+                reply_to: reply_to.map(str::to_string),
+                payload: Arc::clone(&payload),
+            });
         }
     }
 

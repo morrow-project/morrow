@@ -76,33 +76,9 @@ impl Morrow {
         .map_err(|err| BrokerError::with_source("partition read worker failed", err))?
     }
 
-    async fn flush_partition(&self, record: &PublishRecord) -> Result<()> {
-        let stream = record
-            .stream
-            .clone()
-            .ok_or_else(|| BrokerError::msg("durable record has no stream"))?;
-        let partition = crate::stream::PartitionId(
-            record
-                .partition
-                .ok_or_else(|| BrokerError::msg("durable record has no partition"))?,
-        );
-        let partition_logs = self.partition_logs.clone();
-        let permit = self
-            .storage_permits
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| BrokerError::msg("storage worker pool closed"))?;
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            partition_logs.flush_partition(&stream, partition)
-        })
-        .instrument(tracing::info_span!("morrow.partition.flush"))
-        .await
-        .map_err(|err| BrokerError::with_source("partition flush worker failed", err))?
-    }
-
-    pub(super) async fn publish(
+    /// `wait_for_budget` selects whether an exhausted foreground budget fails the
+    /// publish or waits for capacity (used by pipelined publishes).
+    pub(super) async fn publish_admitted(
         &self,
         publisher_id: u64,
         subject_name: String,
@@ -111,6 +87,7 @@ impl Morrow {
         key: Option<Vec<u8>>,
         payload: Vec<u8>,
         producer_ack: Option<protocol::ProducerAckRequest>,
+        wait_for_budget: bool,
     ) -> Result<()> {
         let traceparent = valid_traceparent(&headers).unwrap_or("none");
         let span = tracing::info_span!(
@@ -128,6 +105,30 @@ impl Morrow {
         self.metrics
             .published_bytes_total
             .fetch_add(payload.len() as u64, Ordering::Relaxed);
+        let payload_bytes = payload.len() as u64;
+        let _foreground_reservation = if wait_for_budget {
+            Some(
+                crate::work_scheduler::WorkReservation::acquire_waiting(
+                    self.work_scheduler.clone(),
+                    crate::work_scheduler::WorkClass::Foreground,
+                    1,
+                    payload_bytes,
+                )
+                .await,
+            )
+        } else {
+            crate::work_scheduler::WorkReservation::try_acquire(
+                self.work_scheduler.clone(),
+                crate::work_scheduler::WorkClass::Foreground,
+                1,
+                payload_bytes,
+            )
+            .await
+        };
+        crate::broker_ensure!(
+            _foreground_reservation.is_some(),
+            "foreground publish work budget exhausted"
+        );
         let result = self
             .publish_with_depth(
                 publisher_id,
@@ -156,7 +157,7 @@ impl Morrow {
         publisher_id: u64,
         subject_name: String,
         reply_to: Option<String>,
-        headers: Vec<(String, String)>,
+        mut headers: Vec<(String, String)>,
         key: Option<Vec<u8>>,
         payload: Vec<u8>,
         producer_ack: Option<protocol::ProducerAckRequest>,
@@ -174,6 +175,17 @@ impl Morrow {
             payload.len() <= self.config.max_payload,
             "payload exceeds max payload"
         );
+        let requested_partitioning_epoch = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("Morrow-Partitioning-Epoch"))
+            .map(|(_, value)| {
+                value
+                    .parse::<u64>()
+                    .map_err(|_| BrokerError::msg("Morrow-Partitioning-Epoch must be an integer"))
+            })
+            .transpose()?;
+        headers.retain(|(name, _)| !name.eq_ignore_ascii_case("Morrow-Partitioning-Epoch"));
+        let original_subject = subject_name.clone();
         self.authorize_publish(publisher_id, &subject_name).await?;
         let producer_sequence = producer_ack.as_ref().and_then(|ack| ack.producer.clone());
         let producer_fingerprint = producer_sequence.as_ref().map(|_| {
@@ -236,7 +248,9 @@ impl Morrow {
             payload.len() <= self.config.max_payload,
             "middleware payload exceeds max payload"
         );
-        self.authorize_publish(publisher_id, &subject_name).await?;
+        if subject_name != original_subject {
+            self.authorize_publish(publisher_id, &subject_name).await?;
+        }
         for emitted in emitted_messages {
             Box::pin(self.publish_with_depth(
                 publisher_id,
@@ -257,7 +271,7 @@ impl Morrow {
             crate::broker_bail!("CLUSTER_DURABLE requires clustered mode");
         }
 
-        let (transient_deliveries, route_interest_changes, verbose, namespace) = {
+        let (transient_deliveries, route_interest_changes, verbose, namespace, quota_tenant) = {
             let connections = self.connections.lock().await;
             let client = connections.clients.get(&publisher_id);
             let verbose = client
@@ -266,6 +280,9 @@ impl Morrow {
             let namespace = client
                 .and_then(|client| client.durable_id.clone())
                 .unwrap_or_else(|| DEFAULT_NAMESPACE.to_string());
+            let quota_tenant = client
+                .map(|client| client.quota_tenant.clone())
+                .unwrap_or_else(|| crate::quota::DEFAULT_TENANT.to_string());
             let (deliveries, route_interest_changes) =
                 self.transient.lock().await.prepare_transient_deliveries(
                     &connections,
@@ -274,7 +291,13 @@ impl Morrow {
                     &headers,
                     &payload,
                 );
-            (deliveries, route_interest_changes, verbose, namespace)
+            (
+                deliveries,
+                route_interest_changes,
+                verbose,
+                namespace,
+                quota_tenant,
+            )
         };
         for delivery in transient_deliveries {
             let _ = delivery.sender.send(delivery.frame).await;
@@ -298,11 +321,11 @@ impl Morrow {
 
         let stream = self.config.streams.resolve_primary(&subject_name).cloned();
         let accepted_ack = ack.is_some_and(|ack| ack.level == protocol::AckLevel::Accepted);
-        if accepted_ack {
-            self.send_producer_ack(publisher_id, ack.unwrap(), stream.is_some(), None)
-                .await?;
-        }
         if stream.is_none() {
+            if accepted_ack {
+                self.send_producer_ack(publisher_id, ack.unwrap(), false, None)
+                    .await?;
+            }
             if ack.is_some() && !accepted_ack {
                 crate::broker_bail!("NO_DURABLE_BINDING for subject {subject_name}");
             }
@@ -313,6 +336,57 @@ impl Morrow {
             return Ok(());
         }
         let stream = stream.unwrap();
+        let (partition_count, partitioning_epoch) = self
+            .partitioning_for_stream(
+                stream.name.as_str(),
+                stream.partitions,
+                stream.partitioning.epoch,
+            )
+            .await;
+        if let Some(requested_epoch) = requested_partitioning_epoch {
+            crate::broker_ensure!(
+                requested_epoch == partitioning_epoch,
+                "stale partitioning epoch {requested_epoch}; current epoch is {partitioning_epoch}"
+            );
+        }
+        if accepted_ack {
+            self.send_producer_ack(publisher_id, ack.unwrap(), true, None)
+                .await?;
+        }
+
+        let disk_bytes = 128u64
+            .saturating_add(namespace.len() as u64)
+            .saturating_add(stream.name.as_str().len() as u64)
+            .saturating_add(subject_name.len() as u64)
+            .saturating_add(key.as_ref().map_or(0, Vec::len) as u64)
+            .saturating_add(headers.iter().fold(0usize, |total, (name, value)| {
+                total.saturating_add(name.len()).saturating_add(value.len())
+            }) as u64)
+            .saturating_add(reply_to.as_ref().map_or(0, String::len) as u64)
+            .saturating_add(payload.len() as u64);
+        let Some(disk_reservation) = self.tenant_quotas.reserve_guard(
+            quota_tenant.clone(),
+            crate::quota::TenantQuotaUsage {
+                disk_bytes,
+                ..Default::default()
+            },
+        ) else {
+            self.record_quota_rejection(
+                publisher_id,
+                &quota_tenant,
+                "disk_bytes",
+                "tenant durable disk quota exceeded",
+            );
+            crate::broker_bail!("tenant durable disk quota exceeded");
+        };
+        let schema_id = schema_id_from_headers(&headers)?;
+        if let Some(schema_id) = schema_id {
+            let tenant = self.tenant_for_connection(publisher_id).await?;
+            self.schema_registry
+                .lock()
+                .await
+                .validate_message_metadata(&tenant, &subject_name, schema_id)?;
+        }
 
         if let (Some(producer), Some(fingerprint)) =
             (producer_sequence.as_ref(), producer_fingerprint)
@@ -333,7 +407,13 @@ impl Morrow {
         }
 
         if let Some(cluster) = self.cluster_runtime().await {
-            let partition = select_partition(&stream, &subject_name, key.as_deref(), publisher_id);
+            let partition = select_partition_with_count(
+                &stream,
+                &subject_name,
+                key.as_deref(),
+                publisher_id,
+                partition_count,
+            );
             let stored_headers = headers
                 .iter()
                 .map(|(name, value)| MessageHeader {
@@ -352,26 +432,61 @@ impl Morrow {
                 headers: stored_headers,
                 timestamp_ms: self.hooks.clock.now_ms(),
                 reply_to,
-                schema_id: schema_id_from_headers(&headers)?,
+                schema_id,
                 payload,
-                partitioning_epoch: stream.partitioning.epoch,
+                partitioning_epoch,
                 leader_epoch: 0,
                 legacy_seq: seq,
             };
-            let fsync = ack.is_none_or(|ack| ack.level == protocol::AckLevel::HighDurability);
-            let envelope = cluster
-                .replicate_partition(envelope, fsync)
+            let cluster_durable =
+                ack.is_some_and(|ack| ack.level == protocol::AckLevel::ClusterDurable);
+            let fsync = ack.is_none_or(|ack| {
+                matches!(
+                    ack.level,
+                    protocol::AckLevel::HighDurability | protocol::AckLevel::ClusterDurable
+                )
+            });
+            let envelope = match cluster
+                .replicate_partition(envelope, fsync, cluster_durable)
                 .instrument(tracing::info_span!("morrow.cluster.commit"))
-                .await?;
-            cluster.enforce_retention(self.hooks.clock.now_ms())?;
+                .await
+            {
+                Ok(envelope) => envelope,
+                Err(error) => return Err(error),
+            };
+            disk_reservation.commit();
+            self.acquire_retention_work().await;
+            let retention_result = cluster.enforce_retention(self.hooks.clock.now_ms());
+            self.release_retention_work().await;
+            retention_result?;
             self.apply_cluster_partition(envelope.clone()).await?;
             let _storage_operation = self.storage_gate.read().await;
-            self.inner.lock().await.enforce_stream_retention(
-                &self.partition_logs,
-                &self.config.streams,
-                self.hooks.clock.now_ms(),
-            )?;
+            let tenants = self.config.tenant_quotas.keys().cloned().collect();
+            let changes = self
+                .partition_logs
+                .retention_changes(self.config.streams.definitions(), self.hooks.clock.now_ms());
+            for change in &changes {
+                self.partition_logs.advance_retention(change)?;
+            }
+            self.acquire_retention_work().await;
+            let released_result = self
+                .inner
+                .lock()
+                .await
+                .apply_retention_changes(&changes, &tenants);
+            self.release_retention_work().await;
+            let released = released_result?;
+            for (tenant, bytes) in released {
+                self.tenant_quotas.release(
+                    &tenant,
+                    crate::quota::TenantQuotaUsage {
+                        disk_bytes: bytes,
+                        ..Default::default()
+                    },
+                );
+            }
             let committed_record = PublishRecord::from(envelope.clone());
+            self.apply_materialized_views(&committed_record).await?;
             if let (Some(producer), Some(fingerprint)) =
                 (producer_sequence.as_ref(), producer_fingerprint)
             {
@@ -410,7 +525,20 @@ impl Morrow {
                 value: value.clone(),
             })
             .collect::<Vec<_>>();
-        let partition = select_partition(&stream, &subject_name, key.as_deref(), publisher_id);
+        let partition = select_partition_with_count(
+            &stream,
+            &subject_name,
+            key.as_deref(),
+            publisher_id,
+            partition_count,
+        );
+        let shard = crate::state_shards::shard_for(
+            crate::state_shards::StateShardKey::Partition {
+                stream: stream.name.as_str(),
+                partition: partition.0,
+            },
+            self.state_shard_gates.len(),
+        );
         let pending_envelope = MessageEnvelope {
             namespace,
             stream: stream.name.clone(),
@@ -421,54 +549,109 @@ impl Morrow {
             headers: stored_headers,
             timestamp_ms: self.hooks.clock.now_ms(),
             reply_to,
-            schema_id: schema_id_from_headers(&headers)?,
+            schema_id,
             payload,
-            partitioning_epoch: stream.partitioning.epoch,
+            partitioning_epoch,
             leader_epoch: 0,
             legacy_seq: seq,
         };
-        let record = {
+        let (record, released) = {
             let partition_logs = self.partition_logs.clone();
+            let wal = self.wal.clone();
             let permit = self
                 .storage_permits
                 .clone()
                 .acquire_owned()
                 .await
                 .map_err(|_| BrokerError::msg("storage worker pool closed"))?;
-            let envelope = tokio::task::spawn_blocking(move || {
+            // The partition append and its WAL reference share one blocking hop.
+            // The reference is still written before the publish is acknowledged.
+            let append_result = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                partition_logs.append_envelope(pending_envelope)
+                let envelope = partition_logs.append_envelope(pending_envelope)?;
+                let reference = PartitionAppendRecord::from(&envelope);
+                // Queue the reference and return; the publish awaits its write below,
+                // so this blocking thread is free for the next append.
+                let wal_receiver = wal.enqueue_partition_append(reference);
+                Ok::<_, BrokerError>((envelope, wal_receiver))
             })
             .instrument(tracing::info_span!("morrow.partition.write"))
-            .await
-            .map_err(|err| BrokerError::with_source("partition append worker failed", err))??;
+            .await;
+            let (envelope, wal_receiver) = match append_result {
+                Ok(Ok(appended)) => appended,
+                Ok(Err(error)) => return Err(error),
+                Err(error) => {
+                    return Err(BrokerError::with_source(
+                        "partition append worker failed",
+                        error,
+                    ));
+                }
+            };
+            disk_reservation.commit();
+            let wal_result = wal_receiver?
+                .await
+                .map_err(|_| BrokerError::msg("WAL worker dropped response"))?;
+            wal_result?;
+            let shard_wait_started = Instant::now();
+            let _state_shard_guard = self.state_shard_gates[shard].lock().await;
+            self.metrics
+                .state_shard_wait_us
+                .observe(shard_wait_started.elapsed());
+            let shard_hold_started = Instant::now();
             self.metrics
                 .partition_writes_total
                 .fetch_add(1, Ordering::Relaxed);
-            let reference = PartitionAppendRecord::from(&envelope);
-            let mut inner = self.inner.lock().await;
-            inner.wal.append_partition_append(&reference)?;
-            let record = PublishRecord::from(envelope);
-            if let (Some(stream), Some(partition), Some(offset)) =
-                (record.stream.clone(), record.partition, record.offset)
-            {
+            let record = {
+                let mut inner = self.inner.lock().await;
+                let record = PublishRecord::from(envelope);
+                if let (Some(stream), Some(partition), Some(offset)) =
+                    (record.stream.clone(), record.partition, record.offset)
+                {
+                    inner
+                        .partition_sequences
+                        .insert((stream, partition, offset), record.seq);
+                }
                 inner
-                    .partition_sequences
-                    .insert((stream, partition, offset), record.seq);
+                    .messages
+                    .insert(record.seq, record.clone().into_resident_metadata());
+                inner.observe_published_record(&record);
+                inner.mark_subject_ready(&record.subject);
+                record
+            };
+            drop(_state_shard_guard);
+            self.metrics
+                .state_shard_hold_us
+                .observe(shard_hold_started.elapsed());
+            let tenants = self.config.tenant_quotas.keys().cloned().collect();
+            let changes = self
+                .partition_logs
+                .retention_changes(self.config.streams.definitions(), self.hooks.clock.now_ms());
+            for change in &changes {
+                self.partition_logs.advance_retention(change)?;
             }
-            inner
-                .messages
-                .insert(record.seq, record.clone().into_resident_metadata());
-            inner.observe_published_record(&record);
-            inner.mark_subject_ready(&record.subject);
-            inner.enforce_stream_retention(
-                &self.partition_logs,
-                &self.config.streams,
-                self.hooks.clock.now_ms(),
-            )?;
-            inner.apply_record_compaction(record.seq, &self.config.streams);
-            record
+            self.acquire_retention_work().await;
+            let released_result = self
+                .inner
+                .lock()
+                .await
+                .apply_retention_changes(&changes, &tenants);
+            self.release_retention_work().await;
+            let released = released_result?;
+            self.inner
+                .lock()
+                .await
+                .apply_record_compaction(record.seq, &self.config.streams);
+            (record, released)
         };
+        for (tenant, bytes) in released {
+            self.tenant_quotas.release(
+                &tenant,
+                crate::quota::TenantQuotaUsage {
+                    disk_bytes: bytes,
+                    ..Default::default()
+                },
+            );
+        }
 
         if let (Some(producer), Some(fingerprint)) =
             (producer_sequence.as_ref(), producer_fingerprint)
@@ -487,23 +670,12 @@ impl Morrow {
         }
 
         self.pull_waiters.notify_subject(&record.subject);
+        self.apply_materialized_views(&record).await?;
         self.run_after_commit_middleware(publisher_id, &record)
             .await?;
 
-        if ack.is_none_or(|ack| ack.level == protocol::AckLevel::HighDurability) {
-            match self.hooks.durable_publish_flush_mode {
-                DurablePublishFlushMode::SleepThenFlush => {
-                    tokio::time::sleep(self.config.fsync_interval()).await;
-                    self.flush_partition(&record).await?;
-                    self.wal.flush().await?;
-                }
-                #[cfg(test)]
-                DurablePublishFlushMode::FlushImmediately => {
-                    self.flush_partition(&record).await?;
-                    self.wal.flush().await?;
-                }
-            }
-        }
+        self.flush_stream_publish(publisher_id, ack, &record)
+            .await?;
         drop(storage_operation);
         self.schedule_physical_compaction().await;
 
@@ -570,38 +742,48 @@ impl Morrow {
         if valid {
             let message = inner.messages.get(&ack.seq).cloned();
             acknowledged_record = message.clone();
-            let acknowledged_cursors = match message.as_ref() {
+            let acknowledged_cursor = match message.as_ref() {
                 Some(message) if message.offset.is_some() => {
-                    let consumer = &inner.consumers[&ack.consumer_id];
-                    let mut cursors = consumer.cursors.clone();
-                    cursors.acknowledge(
+                    let mut consumer = inner.consumers.remove(&ack.consumer_id).unwrap();
+                    consumer.cursors.acknowledge(
                         message,
                         &consumer.record.filter_subject,
                         &inner.messages,
                     )?;
-                    Some(cursors)
+                    let stream = message.stream.as_deref().unwrap_or_default();
+                    let partition = message.partition.unwrap_or_default();
+                    let key = format!("{stream}:{partition}");
+                    let delta = consumer
+                        .cursors
+                        .partitions
+                        .get(&key)
+                        .cloned()
+                        .map(|cursor| crate::wal::ConsumerCursorDeltaRecord {
+                            consumer_id: ack.consumer_id.clone(),
+                            cursor,
+                            ack_window: consumer.cursors.ack_window,
+                        });
+                    inner.consumers.insert(ack.consumer_id.clone(), consumer);
+                    delta
                 }
                 _ => None,
             };
             inner
                 .wal
                 .append_ack(ack.seq, &ack.consumer_id, ack.delivery_id)?;
-            let cursor_snapshot = {
+            {
                 let consumer = inner.consumers.get_mut(&ack.consumer_id).unwrap();
                 consumer.in_flight.remove(&ack.seq);
                 consumer.pending.remove(&ack.seq);
                 consumer.pending_attempts.remove(&ack.seq);
-                if let Some(cursors) = acknowledged_cursors {
-                    consumer.cursors = cursors;
-                } else if message.is_some() {
+                if acknowledged_cursor.is_none() && message.is_some() {
                     consumer.acked.insert(ack.seq);
                 }
-                consumer.cursors.clone()
-            };
-            inner.wal.append_consumer_cursor(&ConsumerCursorRecord {
-                consumer_id: ack.consumer_id.clone(),
-                cursors: cursor_snapshot,
-            })?;
+            }
+            inner.acked_cleanup.insert(ack.seq);
+            if let Some(cursor) = acknowledged_cursor {
+                inner.wal.append_consumer_cursor_delta(&cursor)?;
+            }
             inner.mark_consumer_ready(&ack.consumer_id);
             should_cleanup = true;
         }
@@ -609,7 +791,7 @@ impl Morrow {
             inner.cleanup_acked_messages();
         }
         drop(inner);
-        self.wal.flush_due().await?;
+        self.wal.kick_flush_due();
         if valid {
             self.metrics
                 .acknowledgements_total
@@ -666,8 +848,17 @@ impl Morrow {
         let span = tracing::info_span!("morrow.delivery.prepare");
         let started = Instant::now();
         let deliveries = async {
+            let connection_ids = self.inner.lock().await.ready_connection_ids();
             let connections = ConnectionState {
-                clients: self.connections.lock().await.clients.clone(),
+                clients: self
+                    .connections
+                    .lock()
+                    .await
+                    .clients
+                    .iter()
+                    .filter(|(connection_id, _)| connection_ids.contains(connection_id))
+                    .map(|(connection_id, client)| (*connection_id, client.clone()))
+                    .collect(),
             };
             let mut inner = self.inner.lock().await;
             Ok::<_, BrokerError>(inner.prepare_durable_deliveries(
@@ -680,7 +871,7 @@ impl Morrow {
         .instrument(span)
         .await?;
         self.redelivery_notify.notify_one();
-        self.wal.flush_due().await?;
+        self.wal.kick_flush_due();
 
         self.metrics
             .delivery_attempts_total
@@ -710,17 +901,46 @@ impl Morrow {
     pub(super) async fn remove_client(&self, connection_id: u64) -> Result<()> {
         self.pull_waiters.cancel_connection(connection_id);
         self.group_sessions.lock().await.remove(&connection_id);
-        self.connections.lock().await.clients.remove(&connection_id);
-        let route_interest_changes = self
-            .transient
-            .lock()
-            .await
-            .remove_connection_interests(connection_id);
+        let removed_client = self.connections.lock().await.clients.remove(&connection_id);
+        if let Some(client) = &removed_client {
+            self.tenant_quotas
+                .release(&client.quota_tenant, client.quota_usage);
+        }
+        let (route_interest_changes, transient_task_count) = {
+            let mut transient = self.transient.lock().await;
+            let count = transient
+                .subscriptions
+                .keys()
+                .filter(|(client_id, _)| *client_id == connection_id)
+                .count();
+            (transient.remove_connection_interests(connection_id), count)
+        };
+        if let Some(client) = &removed_client {
+            self.tenant_quotas.release(
+                &client.quota_tenant,
+                crate::quota::TenantQuotaUsage {
+                    tasks: transient_task_count,
+                    ..Default::default()
+                },
+            );
+        }
         let mut inner = self.inner.lock().await;
+        let mut durable_task_count = 0;
         for consumer in inner.consumers.values_mut() {
-            consumer.members.remove(&connection_id);
+            if consumer.members.remove(&connection_id).is_some() {
+                durable_task_count += 1;
+            }
         }
         drop(inner);
+        if let Some(client) = &removed_client {
+            self.tenant_quotas.release(
+                &client.quota_tenant,
+                crate::quota::TenantQuotaUsage {
+                    tasks: durable_task_count,
+                    ..Default::default()
+                },
+            );
+        }
         self.update_route_interests(route_interest_changes).await;
         Ok(())
     }

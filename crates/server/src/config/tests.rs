@@ -17,6 +17,7 @@ fn uses_defaults_when_no_config_path_is_supplied() {
     assert_eq!(config.wal_dir, PathBuf::from("./morrow-wal"));
     assert_eq!(config.max_payload, 1_048_576);
     assert!(config.http_listen.is_none());
+    assert!(config.websocket.is_none());
     assert!(config.tls.is_none());
     assert!(!config.auth.enabled);
     assert!(config.cluster.is_none());
@@ -27,6 +28,11 @@ fn parses_json_config() {
     let value = serde_json::json!({
         "listen": "127.0.0.1:4223",
         "http_listen": "127.0.0.1:8223",
+        "websocket": {
+            "listen": "127.0.0.1:8080",
+            "tls": null,
+            "allowed_origins": ["http://localhost:3000"]
+        },
         "admin_token": "admin-secret",
         "wal_dir": "./target/test-wal-config",
         "wal_segment_bytes": 4096,
@@ -46,6 +52,14 @@ fn parses_json_config() {
     let config = Config::from_json(&value).unwrap();
     assert_eq!(config.listen, "127.0.0.1:4223".parse().unwrap());
     assert_eq!(config.http_listen, Some("127.0.0.1:8223".parse().unwrap()));
+    assert_eq!(
+        config.websocket.as_ref().map(|websocket| websocket.listen),
+        Some("127.0.0.1:8080".parse().unwrap())
+    );
+    assert_eq!(
+        config.websocket.as_ref().unwrap().allowed_origins,
+        vec!["http://localhost:3000"]
+    );
     assert_eq!(config.admin_token.as_deref(), Some("admin-secret"));
     assert_eq!(config.wal_dir, PathBuf::from("./target/test-wal-config"));
     assert_eq!(config.wal_segment_bytes, 4096);
@@ -57,10 +71,74 @@ fn parses_json_config() {
     assert_eq!(config.max_fetch_messages, 128);
     assert_eq!(config.max_fetch_bytes, 65_536);
     assert_eq!(config.max_encoded_batch_bytes, 131_072);
+    assert_eq!(config.audit_max_records, 10_000);
+    assert_eq!(config.audit_segment_bytes, 16 * 1_048_576);
     assert!(config.verbose);
     assert!(config.tls.is_none());
     assert!(!config.auth.enabled);
     assert!(config.cluster.is_none());
+}
+
+#[test]
+fn parses_per_tenant_quota_limits() {
+    let config = Config::from_json(&serde_json::json!({
+        "tenant_quotas": {
+            "tenant-a": {
+                "max_connections": 3,
+                "max_memory_bytes": 4096,
+                "max_disk_bytes": 8192,
+                "max_tasks": 7,
+                "max_background_tasks": 9
+            }
+        }
+    }))
+    .unwrap();
+    assert_eq!(
+        config.tenant_quotas.get("tenant-a"),
+        Some(&TenantQuotaConfig {
+            max_connections: 3,
+            max_memory_bytes: 4096,
+            max_disk_bytes: 8192,
+            max_tasks: 7,
+            max_background_tasks: 9,
+        })
+    );
+}
+
+#[test]
+fn rejects_unknown_per_tenant_quota_fields() {
+    let error = Config::from_json(&serde_json::json!({
+        "tenant_quotas": {"tenant-a": {"max_connections": 3, "typo": 1}}
+    }))
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("unknown field tenant_quotas.tenant-a.typo")
+    );
+}
+
+#[test]
+fn parses_configured_materialized_view() {
+    let config = Config::from_json(&serde_json::json!({
+        "views": {
+            "orders-by-id": {
+                "tenant": "tenant-a",
+                "source_stream": "orders",
+                "source_subject": "orders/*",
+                "key_header": "view-key",
+                "max_entries": 10,
+                "max_value_bytes": 1024,
+                "watch_capacity": 20
+            }
+        }
+    }))
+    .unwrap();
+    let view = &config.views["orders-by-id"];
+    assert_eq!(view.tenant, "tenant-a");
+    assert_eq!(view.source_stream, "orders");
+    assert_eq!(view.key_header.as_deref(), Some("view-key"));
+    assert_eq!(view.max_entries, 10);
 }
 
 #[test]
@@ -321,8 +399,87 @@ fn parses_cluster_config() {
     assert_eq!(cluster.node_id, 1);
     assert_eq!(cluster.auth_token, "cluster-secret");
     assert_eq!(cluster.nodes.len(), 2);
+    assert_eq!(cluster.controller_voters, vec![1, 2]);
+    assert_eq!(cluster.role, crate::config::ClusterRole::Combined);
     assert_eq!(cluster.routes.len(), 1);
     assert!(cluster.bootstrap);
+}
+
+#[test]
+fn parses_fixed_controller_voters_and_rejects_broker_voter() {
+    let value = serde_json::json!({
+        "wal_dir": "./target/test-wal-broker-role",
+        "cluster": {
+            "enabled": true,
+            "role": "broker",
+            "node_id": 1,
+            "controller_voters": [2],
+            "auth_token": "cluster-secret",
+            "raft_listen": "127.0.0.1:5321",
+            "allow_insecure_internal_transports": true,
+            "raft_dir": "./target/test-wal-broker-role/raft",
+            "bootstrap": false,
+            "nodes": [
+                {"node_id": 1, "raft_addr": "localhost:5321", "client_addr": "localhost:4321"},
+                {"node_id": 2, "raft_addr": "localhost:5322", "client_addr": "localhost:4322"}
+            ],
+            "election_timeout_min_ms": 200,
+            "election_timeout_max_ms": 400,
+            "heartbeat_interval_ms": 50,
+            "snapshot_threshold": 100
+        }
+    });
+    let config = Config::from_json(&value).unwrap();
+    let cluster = config.cluster.unwrap();
+    assert_eq!(cluster.role, crate::config::ClusterRole::Broker);
+    assert_eq!(cluster.controller_voters, vec![2]);
+    assert!(!cluster.is_controller_voter());
+
+    let mut invalid = value;
+    invalid["cluster"]["controller_voters"] = serde_json::json!([1]);
+    let err = Config::from_json(&invalid).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("broker node must not be a controller voter")
+    );
+}
+
+#[test]
+fn cluster_roles_define_data_and_metadata_plane_membership() {
+    assert!(crate::config::ClusterRole::Combined.serves_client_traffic());
+    assert!(crate::config::ClusterRole::Combined.participates_in_metadata_quorum());
+    assert!(!crate::config::ClusterRole::Controller.serves_client_traffic());
+    assert!(crate::config::ClusterRole::Controller.participates_in_metadata_quorum());
+    assert!(crate::config::ClusterRole::Broker.serves_client_traffic());
+    assert!(!crate::config::ClusterRole::Broker.participates_in_metadata_quorum());
+}
+
+#[test]
+fn controller_role_rejects_data_plane_listeners() {
+    let mut value = serde_json::json!({
+        "websocket": {
+            "listen": "127.0.0.1:4223",
+            "allowed_origins": []
+        },
+        "cluster": {
+            "enabled": true,
+            "role": "controller",
+            "node_id": 1,
+            "auth_token": "cluster-secret",
+            "raft_listen": "127.0.0.1:5221",
+            "allow_insecure_internal_transports": true,
+            "raft_dir": "./target/test-controller-role/raft",
+            "nodes": [
+                {"node_id": 1, "raft_addr": "localhost:5221", "client_addr": "localhost:4221"}
+            ],
+            "controller_voters": [1]
+        }
+    });
+    assert!(Config::from_json(&value).is_err());
+    value["websocket"] = serde_json::Value::Null;
+    value["cluster"]["route_listen"] = serde_json::json!("127.0.0.1:6223");
+    value["cluster"]["route_advertise"] = serde_json::json!("localhost:6223");
+    assert!(Config::from_json(&value).is_err());
 }
 
 #[test]
@@ -492,4 +649,52 @@ fn rejects_invalid_auth_permission_pattern() {
 
     let err = get_auth_config(&value).unwrap_err();
     assert!(err.to_string().contains("invalid subject pattern"));
+}
+
+#[test]
+fn rejects_unknown_fields_at_each_configuration_level() {
+    let mut value = serde_json::json!({
+        "auth": {"enabled": false},
+        "wal_dir": "./target/test-unknown-field"
+    });
+    value["auth"]["enabeld"] = serde_json::json!(true);
+    let err = Config::from_json(&value).unwrap_err();
+    assert!(err.to_string().contains("config.auth.enabeld"));
+}
+
+#[test]
+fn production_requires_security_for_non_loopback_listeners() {
+    let err = Config::from_json(&serde_json::json!({
+        "production": true,
+        "listen": "0.0.0.0:4222",
+        "wal_dir": "./target/test-production-listener"
+    }))
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("TLS for non-loopback client listener")
+    );
+}
+
+#[test]
+fn check_config_is_side_effect_free_and_redacts_secrets() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let config_path = dir.path().join("morrow.json");
+    let wal_dir = dir.path().join("wal");
+    std::fs::write(
+        &config_path,
+        serde_json::to_vec(&serde_json::json!({
+            "production": true,
+            "listen": "127.0.0.1:4222",
+            "admin_token": "secret-value",
+            "wal_dir": wal_dir
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let output = Config::check_file(&config_path).unwrap();
+    assert!(!wal_dir.exists());
+    assert!(!output.contains("secret-value"));
+    assert!(output.contains("authentication_enabled"));
 }

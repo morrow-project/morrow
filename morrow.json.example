@@ -1,5 +1,6 @@
 {
   "listen": "127.0.0.1:4222",
+  "websocket": null,
   "http_listen": null,
   "admin_token": null,
   "quotas": {
@@ -16,6 +17,7 @@
     "client_idle_timeout_ms": 300000,
     "http_header_timeout_ms": 5000
   },
+  "tenant_quotas": {},
   "wal_dir": "./morrow-wal",
   "wal_segment_bytes": 67108864,
   "fsync_interval_ms": 5,
@@ -26,6 +28,8 @@
   "max_fetch_messages": 1024,
   "max_fetch_bytes": 16777216,
   "max_encoded_batch_bytes": 20971520,
+  "audit_max_records": 10000,
+  "audit_segment_bytes": 16777216,
   "verbose": false,
   "tls": null,
   "auth": {

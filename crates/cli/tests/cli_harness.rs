@@ -23,6 +23,9 @@ const CLI_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const SUBSCRIPTION_READY_TIMEOUT: Duration = Duration::from_secs(10);
 static CLI_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[path = "cli_harness/benchmark_tests.rs"]
+mod benchmark_tests;
+
 #[tokio::test]
 async fn cli_ping_against_server() {
     let _guard = CLI_TEST_LOCK.lock().await;
@@ -299,11 +302,15 @@ impl Harness {
         drop(admin_listener);
         let max_payload = 1024;
         let config = Config {
+            production: false,
+            allow_insecure_development: false,
             listen: addr,
+            websocket: None,
             http_listen: Some(admin_addr),
             admin_token: Some(ADMIN_TOKEN.to_string()),
             admin_tls: None,
             quotas: Default::default(),
+            tenant_quotas: Default::default(),
             wal_dir: wal_dir.path().to_path_buf(),
             encryption_key_dir: None,
             encryption_active_key_version: 1,
@@ -316,11 +323,14 @@ impl Harness {
             max_fetch_messages: server::config::DEFAULT_MAX_FETCH_MESSAGES,
             max_fetch_bytes: server::config::DEFAULT_MAX_FETCH_BYTES,
             max_encoded_batch_bytes: server::config::DEFAULT_MAX_ENCODED_BATCH_BYTES,
+            audit_max_records: 10_000,
+            audit_segment_bytes: 16 * 1_048_576,
             verbose: false,
             tls,
             auth,
             cluster: None,
             streams: test_streams(),
+            views: Default::default(),
         };
         let broker = Morrow::open(config).unwrap();
         let server = broker.clone();
@@ -399,6 +409,12 @@ async fn admin_subscriptions(addr: SocketAddr) -> Option<serde_json::Value> {
 
 async fn run_cli<const N: usize>(args: [&str; N]) -> Output {
     let args = args.map(str::to_string);
+    tokio::task::spawn_blocking(move || Command::new(cli_bin()).args(args).output().unwrap())
+        .await
+        .unwrap()
+}
+
+async fn run_cli_args(args: Vec<String>) -> Output {
     tokio::task::spawn_blocking(move || Command::new(cli_bin()).args(args).output().unwrap())
         .await
         .unwrap()

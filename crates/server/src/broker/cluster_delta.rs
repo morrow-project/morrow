@@ -1,6 +1,39 @@
 use super::*;
 
 impl Morrow {
+    pub(super) async fn sync_local_partition_commits(
+        &self,
+        cluster: &ClusterRuntime,
+    ) -> Result<()> {
+        let pending = {
+            let applied = self.local_partition_applied.lock().await;
+            cluster
+                .local_committed_records()?
+                .into_iter()
+                .filter(|envelope| {
+                    let key =
+                        crate::raft::partition_key(envelope.stream.as_str(), envelope.partition.0);
+                    !applied
+                        .get(&key)
+                        .is_some_and(|offset| *offset >= envelope.offset)
+                })
+                .collect::<Vec<_>>()
+        };
+        for envelope in pending {
+            let key = crate::raft::partition_key(envelope.stream.as_str(), envelope.partition.0);
+            let offset = envelope.offset;
+            self.apply_cluster_partition(envelope).await?;
+            self.local_partition_applied
+                .lock()
+                .await
+                .insert(key, offset);
+            self.cluster_application_metrics
+                .delta_applications
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     pub(super) async fn sync_cluster_deltas(&self, cluster: &ClusterRuntime) -> Result<()> {
         let _delta_application = self.cluster_delta_gate.lock().await;
         let Some(batch) = cluster.deltas_after(self.cluster_applied_log_index()) else {
@@ -20,11 +53,19 @@ impl Morrow {
     }
 
     pub(super) async fn apply_cluster_partition(&self, envelope: MessageEnvelope) -> Result<()> {
-        let _delta_application = self.cluster_delta_gate.lock().await;
         self.apply_cluster_partition_ordered(envelope).await
     }
 
     async fn apply_cluster_partition_ordered(&self, envelope: MessageEnvelope) -> Result<()> {
+        let key = crate::raft::partition_key(envelope.stream.as_str(), envelope.partition.0);
+        let partition_gate = {
+            let mut gates = self.cluster_partition_apply_gates.lock().await;
+            gates
+                .entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _partition_apply_guard = partition_gate.lock().await;
         let _storage_operation = self.storage_gate.read().await;
         if self.partition_logs.is_before_retention_floor(
             envelope.stream.as_str(),
@@ -47,10 +88,28 @@ impl Morrow {
         })
         .await
         .map_err(|err| BrokerError::with_source("cluster partition worker failed", err))??;
+        // Disk and worker-pool waits happen before taking the state shard. The
+        // shard protects only the ordered in-memory index update below.
+        let shard = crate::state_shards::shard_for(
+            crate::state_shards::StateShardKey::Partition {
+                stream: envelope.stream.as_str(),
+                partition: envelope.partition.0,
+            },
+            self.state_shard_gates.len(),
+        );
+        let shard_wait_started = Instant::now();
+        let _state_shard_guard = self.state_shard_gates[shard].lock().await;
+        self.metrics
+            .state_shard_wait_us
+            .observe(shard_wait_started.elapsed());
+        let shard_hold_started = Instant::now();
         self.inner
             .lock()
             .await
             .apply_committed_partition(envelope, &self.config.streams)?;
+        self.metrics
+            .state_shard_hold_us
+            .observe(shard_hold_started.elapsed());
         Ok(())
     }
 
@@ -92,7 +151,7 @@ impl Morrow {
                 details: [("generation".to_string(), generation.to_string())]
                     .into_iter()
                     .collect(),
-            });
+            })?;
         }
         Ok(())
     }
@@ -175,6 +234,7 @@ impl DurableBrokerState {
         catalog: &crate::stream::StreamCatalog,
     ) -> Result<()> {
         let record = PublishRecord::from(envelope.clone());
+        let resident_record = record.clone().into_resident_metadata();
         let key = (
             envelope.stream.as_str().to_string(),
             envelope.partition.0,
@@ -182,7 +242,7 @@ impl DurableBrokerState {
         );
         if let Some(existing_seq) = self.partition_sequences.get(&key) {
             crate::broker_ensure!(
-                self.messages.get(existing_seq) == Some(&record),
+                self.messages.get(existing_seq) == Some(&resident_record),
                 "committed partition delta conflicts with local state"
             );
             return Ok(());
@@ -197,8 +257,7 @@ impl DurableBrokerState {
         self.partition_sequences.insert(key, record.seq);
         let subject = record.subject.clone();
         let seq = record.seq;
-        self.messages
-            .insert(seq, record.clone().into_resident_metadata());
+        self.messages.insert(seq, resident_record);
         self.observe_published_record(&record);
         self.mark_subject_ready(&subject);
         self.apply_record_compaction(seq, catalog);

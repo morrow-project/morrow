@@ -16,8 +16,30 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  release-identity-contract:
+    name: Release identity contract
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+      - name: Validate documented release identity
+        run: python3 packaging/tests/release-identity-contract-test.py
+
+  scale-gate-tooling:
+    name: Scale-gate tooling
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+      - name: Validate benchmark scripts
+        run: |
+          sh -n scripts/run-scale-benchmark.sh
+          sh -n scripts/run-publish-benchmark-matrix.sh
+          python3 packaging/tests/scale-benchmark-test.py
+
   test:
     name: Test and build (${{ matrix.name }})
+    if: github.event_name == 'pull_request' || !startsWith(github.event.head_commit.message, 'Prepare release ')
     strategy:
       fail-fast: false
       matrix:
@@ -32,13 +54,16 @@ jobs:
             target: aarch64-unknown-linux-gnu
           - name: macos/arm64
             id: macos-arm64
-            runner: macos-14
+            runner: xcode-27
             target: aarch64-apple-darwin
           # Temporarily omitted while the clustered integration test is investigated.
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Check out source
         uses: actions/checkout@v7
+      - name: Validate packaged systemd unit
+        if: matrix.id == 'linux-amd64'
+        run: packaging/tests/systemd-unit-test.sh
       - name: Set up Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
@@ -123,3 +148,28 @@ jobs:
         uses: github/codeql-action/analyze@v4
         with:
           category: /language:rust
+
+  prometheus-rules:
+    name: Prometheus rule validation
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+      - name: Check rule syntax
+        run: >-
+          docker run --rm
+          --volume "${{ github.workspace }}:/work:ro"
+          --workdir /work
+          --entrypoint promtool
+          prom/prometheus:v3.5.0
+          check rules monitoring/prometheus/morrow-alerts.yml
+      - name: Run rule unit tests
+        run: >-
+          docker run --rm
+          --volume "${{ github.workspace }}:/work:ro"
+          --workdir /work
+          --entrypoint promtool
+          prom/prometheus:v3.5.0
+          test rules monitoring/prometheus/morrow-alerts.test.yml

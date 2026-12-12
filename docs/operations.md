@@ -11,10 +11,75 @@ JSON configuration and defaults to:
 - TLS: disabled
 - authentication: disabled
 - clustering: disabled
+- WebSocket listener: disabled
 
-Important fields include `listen`, `http_listen`, `admin_token` or
-`admin_token_file`, `wal_dir`, `tls`, `auth`, `quotas`, and `cluster`. The
-example file contains the complete default shape.
+Important fields include `listen`, `websocket`, `http_listen`, `admin_token`
+or `admin_token_file`, `wal_dir`, `tls`, `auth`, `quotas`, and `cluster`. The
+example file contains the complete default shape. `tenant_quotas` optionally
+maps tenant identifiers to `max_connections`, `max_memory_bytes`,
+`max_disk_bytes`, `max_tasks`, and `max_background_tasks`; omitted tenant
+limits use the global tenant defaults. Tenant usage is node-local.
+
+Use `morrow-server --check-config CONFIG_PATH` before deployment to validate the
+configuration without opening listeners or creating storage directories. It
+prints a redacted effective configuration. Set `production` to `true` to
+require TLS and authentication on non-loopback client/WebSocket listeners and
+admin TLS on a non-loopback admin listener. The explicit
+`allow_insecure_development` override is intended only for isolated local
+testing.
+
+Audit durability is configured with `audit_max_records`, the bounded recent
+in-memory window, and `audit_segment_bytes`, the on-disk rotation threshold.
+The durable audit chain is never truncated by the in-memory window; archive
+segments only with their chain verification evidence. Morrow does not perform
+automatic audit retention or deletion, so operators must provision storage and
+retain the segment sequence needed for full-chain verification.
+
+### WebSocket listener
+
+The WebSocket listener is independent from the native TCP listener. Enable it
+with a separate address and an explicit origin allowlist:
+
+```json
+{
+  "listen": "127.0.0.1:4222",
+  "websocket": {
+    "listen": "127.0.0.1:8080",
+    "tls": null,
+    "allowed_origins": ["http://localhost:3000"]
+  }
+}
+```
+
+The listener negotiates `morrow.v1.text` and bridges the existing text session
+protocol, so native TCP session handling, authentication, authorization,
+subscriptions, request/reply, and ACK behavior remain shared. An `Origin`
+header is accepted only when it appears in `allowed_origins`; non-browser
+clients that omit `Origin` are allowed. An unknown requested subprotocol is
+rejected rather than silently downgraded.
+
+For WSS, put the server certificate and key under the nested listener TLS
+configuration:
+
+```json
+{
+  "websocket": {
+    "listen": "0.0.0.0:8443",
+    "tls": {
+      "cert_file": "./secrets/websocket.crt",
+      "key_file": "./secrets/websocket.key",
+      "handshake_timeout_ms": 2000
+    },
+    "allowed_origins": ["https://app.example.com"]
+  }
+}
+```
+
+WebSocket messages are bounded by the server frame/payload limits, and the
+existing per-connection outbound quota provides backpressure for slow clients.
+The separate `morrow_websocket_*` Prometheus metrics cover active and accepted
+connections, message/byte traffic, and transport errors. For browser clients,
+see [`clients/morrow-ws`](../clients/morrow-ws/README.md).
 
 ## Storage
 
@@ -41,6 +106,19 @@ listeners in a cluster. Do not enable
 `allow_insecure_internal_transports` outside isolated local testing.
 
 ## Administration
+
+### Process shutdown
+
+`morrow-server` treats SIGINT and SIGTERM as the same graceful shutdown
+request. Readiness reports `503` with reason `shutting_down` before the broker
+stops accepting new client connections. The shutdown path cancels pull waiters,
+flushes partition logs, checkpoints the control WAL, and flushes the WAL before
+the process exits; a storage error is returned as a non-zero process result.
+
+Service managers should send SIGTERM and wait for the service stop timeout
+before forcefully terminating the process. Keep the process's WAL and
+partition directories on persistent storage so a subsequent start can replay
+the checkpoint and recover durable state.
 
 When `http_listen` is configured, the admin listener exposes two health
 endpoints that do not require the admin bearer token:

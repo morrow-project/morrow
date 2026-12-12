@@ -16,6 +16,12 @@ payload bodies.
 
 1. The client opens a TCP connection to the broker.
 2. If the listener is TLS-enabled, the TLS handshake happens first.
+
+Producer acknowledgement contract negotiation is explicit: `INFO` advertises
+`ack_contract_versions`, and a client may request `ack_contract_version` in
+`CONN`. Legacy clients omit the field and retain the legacy numeric ACK
+semantics. A negotiated `P-ACK` appends `contract=<version>`; unsupported
+versions are rejected rather than downgraded.
 3. The server immediately sends one `INFO` frame.
 4. The client sends `CONN <json>`.
 5. The client may then use the commands supported by its negotiated protocol
@@ -673,6 +679,20 @@ deliveries. `Morrow-QoS`, `Morrow-Msg-Id`, and `Morrow-Key` are broker metadata
 and are not forwarded to subscribers.
 
 Successful QoS publishes receive `P-ACK` and do not also receive verbose `+OK`.
+
+Pipelining: a client may send several QoS publishes before reading their
+replies. The server may process them concurrently, so their `P-ACK`s, and any
+`-ERR` from a failed publish, can arrive in any order relative to each other.
+Match `P-ACK`s by `<msg-id>`. A pipelined publish that fails sends an
+unlabelled `-ERR`, so clients that pipeline should treat it as a reply to one of
+their earlier publishes. The server keeps a small fixed number of pipelined
+publishes in flight per connection, and it stops reading while that limit is
+reached.
+
+Every other command is a barrier. The server completes all earlier pipelined
+publishes, including sending their replies, before it handles the command. So
+a `PING`'s `PONG` arrives after every earlier `P-ACK` and `-ERR`. Publishes
+without `Morrow-QoS` are not pipelined, so their replies keep their order.
 QoS levels 1 through 3 require a configured stream binding for the publish
 subject; an unbound subject receives `-ERR 'NO_DURABLE_BINDING /...'`. Level 0
 may succeed without a stream binding and reports `retained=false`. Other

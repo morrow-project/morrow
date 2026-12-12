@@ -1,6 +1,9 @@
 use super::delivery_index::scheduled_at_ms;
 use super::*;
 
+const MAX_DURABLE_DELIVERIES_PER_TURN: usize = 64;
+const MAX_DURABLE_DELIVERY_BYTES_PER_TURN: usize = 1024 * 1024;
+
 impl DurableBrokerState {
     pub(super) fn prepare_durable_deliveries(
         &mut self,
@@ -11,8 +14,22 @@ impl DurableBrokerState {
     ) -> Result<Vec<Delivery>> {
         let mut deliveries = Vec::new();
         let consumer_ids = std::mem::take(&mut self.ready_consumers);
+        let mut processed = 0;
+        let mut processed_bytes = 0usize;
         for consumer_id in consumer_ids {
+            if processed >= MAX_DURABLE_DELIVERIES_PER_TURN
+                || processed_bytes >= MAX_DURABLE_DELIVERY_BYTES_PER_TURN
+            {
+                self.ready_consumers.insert(consumer_id);
+                continue;
+            }
             loop {
+                if processed >= MAX_DURABLE_DELIVERIES_PER_TURN
+                    || processed_bytes >= MAX_DURABLE_DELIVERY_BYTES_PER_TURN
+                {
+                    self.ready_consumers.insert(consumer_id.clone());
+                    break;
+                }
                 let Some((seq, connection_id, sid, attempt, deadline_ms, message)) =
                     self.next_delivery_for(&consumer_id, connections, partition_logs, now)?
                 else {
@@ -147,6 +164,8 @@ impl DurableBrokerState {
                         delivery_message.payload.len(),
                     );
                 }
+                processed += 1;
+                processed_bytes = processed_bytes.saturating_add(delivery_message.payload.len());
             }
         }
         Ok(deliveries)
@@ -393,10 +412,10 @@ impl DurableBrokerState {
     }
 
     pub(super) fn cleanup_acked_messages(&mut self) {
-        let removable: Vec<_> = self
-            .messages
-            .iter()
-            .filter(|(seq, _)| {
+        let candidates = std::mem::take(&mut self.acked_cleanup);
+        let removable: Vec<_> = candidates
+            .into_iter()
+            .filter(|seq| {
                 if self
                     .messages
                     .get(seq)
@@ -418,7 +437,6 @@ impl DurableBrokerState {
                 }
                 interested
             })
-            .map(|(seq, _)| *seq)
             .collect();
         for seq in removable {
             if let Some(record) = self.messages.remove(&seq)

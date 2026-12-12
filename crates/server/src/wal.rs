@@ -25,6 +25,7 @@ const KIND_DEAD_LETTER: u8 = 8;
 const KIND_DEAD_LETTER_PURGE: u8 = 9;
 const KIND_PRODUCER_SEQUENCE: u8 = 10;
 const KIND_GROUP_STATE: u8 = 11;
+const KIND_CONSUMER_CURSOR_DELTA: u8 = 12;
 pub(super) const ENCRYPTED_BODY_MAGIC: &[u8] = b"MORROW-WAL-ENC1\n";
 pub const DEFAULT_WAL_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -150,6 +151,12 @@ pub struct ConsumerCursorRecord {
     pub cursors: crate::consumer_cursor::ConsumerCursorSet,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsumerCursorDeltaRecord {
+    pub consumer_id: String,
+    pub cursor: crate::consumer_cursor::PartitionCursor,
+    pub ack_window: usize,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsumerDeleteRecord {
     pub consumer_id: String,
 }
@@ -219,6 +226,13 @@ pub struct WalMetrics {
     pub checkpoints: u64,
     pub truncations: u64,
     pub deleted_segments: u64,
+    pub partition_append_batches: u64,
+    pub partition_append_records: u64,
+    pub partition_append_bytes: u64,
+    pub partition_append_batch_max_records: u64,
+    pub partition_append_batch_max_bytes: u64,
+    pub partition_append_batch_wait_us: u64,
+    pub flushes: u64,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -239,14 +253,25 @@ pub struct WalStatus {
     pub checkpoints: u64,
     pub truncations: u64,
     pub deleted_segments: u64,
+    pub partition_append_batches: u64,
+    pub partition_append_records: u64,
+    pub partition_append_bytes: u64,
+    pub partition_append_batch_max_records: u64,
+    pub partition_append_batch_max_bytes: u64,
+    pub partition_append_batch_wait_us: u64,
+    pub flushes: u64,
 }
 
+mod append;
 mod cursor;
+mod files;
+mod maintenance;
+mod open;
 mod record_io;
 mod replay;
 mod wal;
 
-use self::{cursor::*, record_io::*, replay::*};
+use self::{cursor::*, files::*, record_io::*, replay::*};
 
 #[cfg(test)]
 mod tests;

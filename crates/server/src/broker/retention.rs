@@ -2,24 +2,26 @@ use super::*;
 use crate::partition_log::RetentionChange;
 
 impl DurableBrokerState {
-    pub(super) fn enforce_stream_retention(
+    pub(super) fn apply_retention_changes(
         &mut self,
-        partition_logs: &PartitionLogSet,
-        catalog: &crate::stream::StreamCatalog,
-        now_ms: u64,
-    ) -> Result<()> {
-        let changes = partition_logs.retention_changes(catalog.definitions(), now_ms);
-        for change in &changes {
-            self.apply_retention_change(partition_logs, change)?;
+        changes: &[RetentionChange],
+        tenants: &std::collections::BTreeSet<String>,
+    ) -> Result<HashMap<String, u64>> {
+        let mut released = HashMap::new();
+        for change in changes {
+            for (tenant, bytes) in self.apply_retention_change_metadata(change, tenants)? {
+                *released.entry(tenant).or_default() += bytes;
+            }
         }
-        Ok(())
+        Ok(released)
     }
 
-    fn apply_retention_change(
+    fn apply_retention_change_metadata(
         &mut self,
-        partition_logs: &PartitionLogSet,
         change: &RetentionChange,
-    ) -> Result<()> {
+        tenants: &std::collections::BTreeSet<String>,
+    ) -> Result<HashMap<String, u64>> {
+        let mut released = HashMap::new();
         let removed = self
             .messages
             .iter()
@@ -31,19 +33,19 @@ impl DurableBrokerState {
             })
             .map(|(seq, _)| *seq)
             .collect::<HashSet<_>>();
-        let retained = self
+        for record in self
             .messages
             .values()
-            .filter(|record| retained_partition_record(record, change))
-            .filter(|record| {
-                record
-                    .offset
-                    .is_some_and(|offset| offset >= change.earliest_offset)
-            })
-            .map(|record| partition_logs.load_record(record))
-            .map(|record| record.and_then(|record| message_envelope(&record)))
-            .collect::<Result<Vec<_>>>()?;
-        partition_logs.retain_partition(change, &retained)?;
+            .filter(|record| removed.contains(&record.seq))
+        {
+            let tenant = tenants
+                .iter()
+                .find(|tenant| record.subject.starts_with(&format!("{tenant}.")))
+                .cloned()
+                .unwrap_or_else(|| crate::quota::DEFAULT_TENANT.to_string());
+            *released.entry(tenant).or_default() +=
+                crate::quota::persistent_publish_record_bytes(record);
+        }
         self.messages.retain(|seq, _| !removed.contains(seq));
         self.remove_compaction_sequences(&removed);
         self.partition_sequences
@@ -62,7 +64,7 @@ impl DurableBrokerState {
             );
         }
         self.ready_consumers.extend(self.consumers.keys().cloned());
-        Ok(())
+        Ok(released)
     }
 }
 

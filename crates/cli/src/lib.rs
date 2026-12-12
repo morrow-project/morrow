@@ -42,10 +42,80 @@ pub enum Command {
         ack: bool,
         max_messages: Option<usize>,
     },
+    Bench {
+        mode: BenchmarkMode,
+        target: String,
+        options: BenchmarkOptions,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BenchmarkMode {
+    Pub,
+    Sub,
+    PubSub,
+    Request,
+    Serve,
+    Consume,
+    Fetch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PublishMode {
+    FireAndForget,
+    Sync,
+    Async,
+    Batch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubjectOrder {
+    Sequential,
+    Random,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BenchmarkOptions {
+    pub messages: Option<usize>,
+    pub duration_ms: Option<u64>,
+    pub clients: usize,
+    pub publishers: usize,
+    pub subscribers: usize,
+    pub concurrency: usize,
+    pub throughput: u64,
+    pub payload_size: usize,
+    pub payload_file: Option<PathBuf>,
+    pub headers: Vec<(String, String)>,
+    pub publish_mode: PublishMode,
+    pub ack_level: Option<AckLevel>,
+    pub max_in_flight: usize,
+    pub batch_size: usize,
+    pub subjects: usize,
+    pub subject_order: SubjectOrder,
+    pub key_cardinality: usize,
+    pub sleep_ms: u64,
+    pub warmup_ms: u64,
+    pub seed: u64,
+    pub queue: Option<String>,
+    pub ack: bool,
+    pub durable_id: Option<String>,
+    pub timeout_ms: u64,
+    pub max_bytes: usize,
+    pub json: bool,
+    pub csv: Option<PathBuf>,
+    pub stream: Option<String>,
+    pub partition_metadata: Option<PathBuf>,
+    pub partition_metadata_url: Option<String>,
+    pub partition_metadata_token: Option<String>,
 }
 #[derive(Debug, Clone)]
 pub struct Args {
     pub config_path: PathBuf,
+    pub server: Option<SocketAddr>,
+    pub config_path_explicit: bool,
     pub command: Command,
 }
 #[derive(Debug, Clone)]
@@ -76,6 +146,8 @@ struct CliConnectConfig {
 
 #[path = "cli/args.rs"]
 mod args;
+#[path = "cli/bench.rs"]
+mod bench;
 #[path = "cli/config.rs"]
 mod config;
 #[path = "cli/error.rs"]
@@ -84,7 +156,9 @@ mod error;
 mod parse_commands;
 #[path = "cli/run.rs"]
 mod run;
-use self::{parse_commands::*, run::Result};
+#[path = "cli/usage.rs"]
+mod usage;
+use self::{parse_commands::*, run::Result, usage::usage};
 pub use run::{CliError, run};
 
 #[cfg(test)]

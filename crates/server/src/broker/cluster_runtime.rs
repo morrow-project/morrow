@@ -60,6 +60,16 @@ impl ClusterRuntime {
         }
     }
 
+    pub(super) fn local_committed_records(
+        &self,
+    ) -> Result<Vec<crate::partition_log::MessageEnvelope>> {
+        match self {
+            Self::Real(runtime) => runtime.local_committed_records(),
+            #[cfg(test)]
+            Self::Fake(_) => Ok(Vec::new()),
+        }
+    }
+
     pub(super) fn is_local_partition_replica(&self, stream: &str, partition: u32) -> bool {
         match self {
             Self::Real(runtime) => runtime.is_local_partition_replica(stream, partition),
@@ -84,11 +94,57 @@ impl ClusterRuntime {
         &self,
         envelope: MessageEnvelope,
         fsync: bool,
+        cluster_durable: bool,
     ) -> Result<MessageEnvelope> {
         match self {
-            Self::Real(runtime) => runtime.replicate_partition(envelope, fsync).await,
+            Self::Real(runtime) => {
+                runtime
+                    .replicate_partition(envelope, fsync, cluster_durable)
+                    .await
+            }
             #[cfg(test)]
-            Self::Fake(runtime) => runtime.replicate_partition(envelope, fsync).await,
+            Self::Fake(runtime) => {
+                runtime
+                    .replicate_partition(envelope, fsync, cluster_durable)
+                    .await
+            }
+        }
+    }
+
+    pub(super) async fn replicate_partition_batch(
+        &self,
+        envelopes: Vec<MessageEnvelope>,
+        fsync: bool,
+        cluster_durable: bool,
+    ) -> Result<Vec<MessageEnvelope>> {
+        match self {
+            Self::Real(runtime) => {
+                runtime
+                    .replicate_partition_batch(envelopes, fsync, cluster_durable)
+                    .await
+            }
+            #[cfg(test)]
+            Self::Fake(runtime) => {
+                let mut replicated = Vec::with_capacity(envelopes.len());
+                for envelope in envelopes {
+                    replicated.push(
+                        runtime
+                            .replicate_partition(envelope, fsync, cluster_durable)
+                            .await?,
+                    );
+                }
+                Ok(replicated)
+            }
+        }
+    }
+
+    pub(super) fn partition_ingress_metrics(
+        &self,
+    ) -> Option<crate::raft::partition_runtime::PartitionIngressMetricsSnapshot> {
+        match self {
+            Self::Real(runtime) => Some(runtime.partition_ingress_metrics()),
+            #[cfg(test)]
+            Self::Fake(_) => None,
         }
     }
 
@@ -105,6 +161,14 @@ impl ClusterRuntime {
             Self::Real(runtime) => runtime.current_leader().await,
             #[cfg(test)]
             Self::Fake(runtime) => runtime.current_leader().await,
+        }
+    }
+
+    pub(super) fn partition_assignment_count(&self) -> usize {
+        match self {
+            Self::Real(runtime) => runtime.partition_assignment_count(),
+            #[cfg(test)]
+            Self::Fake(runtime) => runtime.durable_state().partition_assignments.len(),
         }
     }
 

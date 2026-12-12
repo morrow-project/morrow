@@ -86,13 +86,47 @@ impl Morrow {
             !self.inner.lock().await.consumers.contains_key(&consumer_id),
             "consumer already exists"
         );
+        let quota_tenant = self
+            .connections
+            .lock()
+            .await
+            .clients
+            .get(&connection_id)
+            .map(|client| client.quota_tenant.clone())
+            .ok_or_else(|| BrokerError::msg("unknown connection"))?;
+        if !self.tenant_quotas.try_reserve(
+            &quota_tenant,
+            crate::quota::TenantQuotaUsage {
+                background_tasks: 1,
+                ..Default::default()
+            },
+        ) {
+            self.record_quota_rejection(
+                connection_id,
+                &quota_tenant,
+                "background_tasks",
+                "tenant background task quota exceeded",
+            );
+            crate::broker_bail!("tenant background task quota exceeded");
+        }
 
         if let Some(cluster) = self.cluster_runtime().await {
-            self.cluster_write(
-                &cluster,
-                BrokerCommand::CursorConsumerUpsert { record, cursors },
-            )
-            .await?;
+            if let Err(error) = self
+                .cluster_write(
+                    &cluster,
+                    BrokerCommand::CursorConsumerUpsert { record, cursors },
+                )
+                .await
+            {
+                self.tenant_quotas.release(
+                    &quota_tenant,
+                    crate::quota::TenantQuotaUsage {
+                        background_tasks: 1,
+                        ..Default::default()
+                    },
+                );
+                return Err(error);
+            }
         } else {
             let mut inner = self.inner.lock().await;
             crate::broker_ensure!(
@@ -123,7 +157,7 @@ impl Morrow {
             );
             inner.mark_consumer_ready(&consumer_id);
             drop(inner);
-            self.wal.flush_due().await?;
+            self.wal.kick_flush_due();
         }
         self.send_to(connection_id, protocol::consumer_ok("CREATE", &name))
             .await
@@ -157,9 +191,25 @@ impl Morrow {
             }
             inner.ready_consumers.remove(&consumer_id);
             drop(inner);
-            self.wal.flush_due().await?;
+            self.wal.kick_flush_due();
         }
         self.pull_waiters.cancel_consumer(&consumer_id);
+        let quota_tenant = self
+            .connections
+            .lock()
+            .await
+            .clients
+            .get(&connection_id)
+            .map(|client| client.quota_tenant.clone());
+        if let Some(quota_tenant) = quota_tenant {
+            self.tenant_quotas.release(
+                &quota_tenant,
+                crate::quota::TenantQuotaUsage {
+                    background_tasks: 1,
+                    ..Default::default()
+                },
+            );
+        }
         self.send_to(connection_id, protocol::consumer_ok("DELETE", &name))
             .await
     }
@@ -370,7 +420,7 @@ impl Morrow {
             .zip(leases)
             .map(|((_, _, _, message), lease)| PullDelivery { message, lease })
             .collect();
-        self.wal.flush_due().await?;
+        self.wal.kick_flush_due();
         Ok(PullBatch { deliveries, bytes })
     }
 
@@ -513,7 +563,7 @@ impl Morrow {
         inner.schedule_lease(consumer_id, seq, &record);
         drop(inner);
         self.redelivery_notify.notify_one();
-        self.wal.flush_due().await?;
+        self.wal.kick_flush_due();
         Ok(())
     }
 

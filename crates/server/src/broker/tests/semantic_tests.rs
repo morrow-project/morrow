@@ -1,6 +1,144 @@
 use super::*;
 
 #[tokio::test]
+async fn partition_expansion_is_epoch_fenced_by_broker_runtime() {
+    let dir = TempDir::new().unwrap();
+    let broker = deterministic_broker(
+        test_config(dir.path()),
+        Arc::new(ManualClock::new(1_000)),
+        None,
+    );
+
+    let plan = broker.begin_partition_expansion("orders", 8).await.unwrap();
+    assert_eq!(plan.from_partitions, 1);
+    assert_eq!(plan.to_partitions, 8);
+    assert!(!broker.partition_expansion_epoch("orders", 4).await.unwrap());
+    assert!(
+        broker
+            .mark_partition_expansion_prepared("orders", 8)
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        broker.activate_partition_expansion("orders").await.unwrap(),
+        (8, 2)
+    );
+    assert!(broker.partition_expansion_epoch("orders", 2).await.unwrap());
+
+    let mut stale = TestClient::connect_durable(&broker, "stale-router", 25).await;
+    stale
+        .publish_hpub(
+            "orders/created",
+            &[("Morrow-Partitioning-Epoch", "1")],
+            b"stale",
+        )
+        .await;
+    assert!(
+        stale
+            .read_frame()
+            .await
+            .contains("stale partitioning epoch")
+    );
+}
+
+#[tokio::test]
+async fn partition_expansion_state_survives_restart() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    let broker = deterministic_broker(config.clone(), Arc::new(ManualClock::new(1_000)), None);
+    broker.begin_partition_expansion("orders", 4).await.unwrap();
+    broker
+        .mark_partition_expansion_prepared("orders", 4)
+        .await
+        .unwrap();
+    assert_eq!(
+        broker.activate_partition_expansion("orders").await.unwrap(),
+        (4, 2)
+    );
+    drop(broker);
+
+    let restarted = deterministic_broker(config, Arc::new(ManualClock::new(2_000)), None);
+    assert!(
+        restarted
+            .partition_expansion_epoch("orders", 2)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn configured_materialized_view_projects_committed_records() {
+    let dir = TempDir::new().unwrap();
+    let mut config = test_config(dir.path());
+    config.views.insert(
+        "orders-view".to_string(),
+        crate::config::ViewConfig {
+            tenant: "default".to_string(),
+            source_stream: "orders".to_string(),
+            source_subject: Some("orders/*".to_string()),
+            key_header: None,
+            max_entries: 10,
+            max_value_bytes: 1024,
+            watch_capacity: 10,
+        },
+    );
+    let broker = deterministic_broker(config, Arc::new(ManualClock::new(1_000)), None);
+    let mut publisher = TestClient::connect_durable(&broker, "publisher", 25).await;
+    publisher.publish("orders/created", b"hello").await;
+    publisher.ping_roundtrip().await;
+
+    let views = broker.views.lock().await;
+    assert_eq!(
+        views["orders-view"].view.point_read("orders/created"),
+        Some(&b"hello"[..])
+    );
+    assert_eq!(views["orders-view"].view.entry_count(), 1);
+    drop(views);
+    assert!(broker.set_view_paused("orders-view", true).await);
+    assert!(broker.rebuild_view("orders-view").await.unwrap());
+    assert!(broker.set_view_paused("orders-view", false).await);
+}
+
+#[tokio::test]
+async fn dynamic_materialized_view_persists_definition_and_exposes_watch_cursor() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    let broker = deterministic_broker(config.clone(), Arc::new(ManualClock::new(1_000)), None);
+    assert!(
+        broker
+            .create_view(
+                "orders-watch",
+                crate::broker::state::ViewCreateRequest {
+                    tenant: "default".to_string(),
+                    source_stream: "orders".to_string(),
+                    source_subject: Some("orders/*".to_string()),
+                    key_header: None,
+                    max_entries: 10,
+                    max_value_bytes: 1024,
+                    watch_capacity: 10,
+                },
+            )
+            .await
+            .unwrap()
+    );
+    let mut publisher = TestClient::connect_durable(&broker, "publisher", 25).await;
+    publisher.publish("orders/created", b"hello").await;
+    publisher.ping_roundtrip().await;
+    let watch = broker.view_watch("orders-watch", 0).await.unwrap().unwrap();
+    assert_eq!(watch.events.len(), 1);
+    assert_eq!(watch.events[0].sequence, 1);
+    assert_eq!(watch.events[0].update.value, Some(b"hello".to_vec()));
+    drop(broker);
+
+    let reopened = Morrow::open(config).unwrap();
+    let views = reopened.views.lock().await;
+    assert_eq!(
+        views["orders-watch"].view.point_read("orders/created"),
+        Some(&b"hello"[..])
+    );
+}
+
+#[tokio::test]
 async fn auth_enabled_generates_fresh_nonce_per_connection() {
     let dir = TempDir::new().unwrap();
     let mut config = test_config(dir.path());
@@ -41,6 +179,72 @@ async fn auth_enabled_generates_fresh_nonce_per_connection() {
     assert_ne!(first, second);
     assert_eq!(first.len(), 64);
     assert_eq!(second.len(), 64);
+}
+
+#[tokio::test]
+async fn broker_transaction_coordinator_recovers_terminal_state() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    let broker = Morrow::open(config.clone()).unwrap();
+    broker
+        .transaction_begin("tx-1", "default", "producer-1", 1)
+        .await
+        .unwrap();
+    broker
+        .transaction_append(
+            "tx-1",
+            crate::transaction::TransactionWrite {
+                stream: "orders".to_string(),
+                partition: crate::stream::PartitionId(0),
+                offset: 1,
+                bytes: b"payload".to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+    broker.transaction_prepare("tx-1").await.unwrap();
+    let committed = broker.transaction_commit("tx-1").await.unwrap();
+    assert_eq!(committed.id, "tx-1");
+    drop(broker);
+
+    let reopened = Morrow::open(config).unwrap();
+    assert_eq!(
+        reopened.transaction_status("tx-1").await,
+        Some(crate::transaction::TransactionStatus::Committed)
+    );
+}
+
+#[tokio::test]
+async fn broker_schema_registry_enforces_schema_id_on_publish() {
+    let scenario = Scenario::new();
+    let schema_id = scenario
+        .broker()
+        .schema_registry
+        .lock()
+        .await
+        .register(crate::schema_registry::SchemaRegistration {
+            tenant: "default".to_string(),
+            subject: "orders".to_string(),
+            format: crate::schema_registry::SchemaFormat::JsonSchema,
+            definition: r#"{"type":"object"}"#.to_string(),
+            references: Vec::new(),
+        })
+        .unwrap()
+        .id;
+    let mut publisher = scenario.connect_durable("publisher", 25).await;
+    let schema_id_header = schema_id.to_string();
+    publisher
+        .publish_hpub(
+            "orders",
+            &[("Morrow-Schema-Id", schema_id_header.as_str())],
+            b"payload",
+        )
+        .await;
+    publisher.ping_roundtrip().await;
+    publisher
+        .publish_hpub("orders", &[("Morrow-Schema-Id", "999999")], b"payload")
+        .await;
+    assert!(publisher.read_frame().await.starts_with("-ERR "));
 }
 #[tokio::test]
 async fn non_durable_connect_subscribes_as_transient_core() {
@@ -677,6 +881,25 @@ async fn http_cluster_endpoint_reports_standalone_node() {
     assert!(response.contains("\"leader_id\":null"));
     assert!(response.contains("\"peers\":[]"));
 }
+
+#[tokio::test]
+async fn partition_metadata_response_is_versioned_and_filterable() {
+    let scenario = Scenario::new_fake_cluster_local_node(3, 1, Some(1));
+
+    let response = scenario
+        .broker()
+        .partition_metadata_response(Some("orders"))
+        .await;
+
+    assert_eq!(response.version, 1);
+    assert!(
+        response
+            .partitions
+            .iter()
+            .all(|partition| partition.stream == "orders")
+    );
+}
+
 #[tokio::test]
 async fn http_cluster_endpoint_reports_cluster_role_and_leader() {
     let scenario = Scenario::new_fake_cluster_local_node(3, 1, Some(1));

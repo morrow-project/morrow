@@ -79,11 +79,15 @@ async fn secure_secret_permissions_are_used_for_tls_authentication() {
     let valid_seed = [7_u8; 32];
     let auth = ClientAuth::from_seed("connector-orders", valid_seed);
     let broker = server::Morrow::open(server::Config {
+        production: false,
+        allow_insecure_development: false,
         listen: addr,
+        websocket: None,
         http_listen: None,
         admin_token: None,
         admin_tls: None,
         quotas: Default::default(),
+        tenant_quotas: Default::default(),
         wal_dir: dir.path().join("wal"),
         encryption_key_dir: None,
         encryption_active_key_version: 1,
@@ -96,6 +100,8 @@ async fn secure_secret_permissions_are_used_for_tls_authentication() {
         max_fetch_messages: server::config::DEFAULT_MAX_FETCH_MESSAGES,
         max_fetch_bytes: server::config::DEFAULT_MAX_FETCH_BYTES,
         max_encoded_batch_bytes: server::config::DEFAULT_MAX_ENCODED_BATCH_BYTES,
+        audit_max_records: 10_000,
+        audit_segment_bytes: 16 * 1_048_576,
         verbose: false,
         tls: Some(TlsConfig {
             cert_file: fixture("morrow-cert.pem"),
@@ -118,6 +124,7 @@ async fn secure_secret_permissions_are_used_for_tls_authentication() {
         },
         cluster: None,
         streams: server::stream::StreamCatalog::new(Vec::new()).unwrap(),
+        views: Default::default(),
     })
     .unwrap();
     let server = broker.clone();

@@ -1,13 +1,34 @@
 use super::*;
 
 impl CliConfig {
-    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+    pub fn load(path: impl AsRef<Path>, use_defaults_if_missing: bool) -> Result<Self> {
         let path = path.as_ref();
-        let contents = fs::read_to_string(path)
-            .map_err(|err| CliError::with_source(format!("reading {}", path.display()), err))?;
+        let contents = match fs::read_to_string(path) {
+            Ok(contents) => contents,
+            Err(err) if use_defaults_if_missing && err.kind() == std::io::ErrorKind::NotFound => {
+                return Self::from_json(&serde_json::Value::Object(Default::default()));
+            }
+            Err(err) => {
+                return Err(CliError::with_source(
+                    format!("reading {}", path.display()),
+                    err,
+                ));
+            }
+        };
         let value: serde_json::Value = serde_json::from_str(&contents)
             .map_err(|err| CliError::with_source(format!("parsing {}", path.display()), err))?;
         Self::from_json(&value)
+    }
+
+    pub(super) fn with_server(mut self, server: Option<SocketAddr>) -> Self {
+        if let Some(server) = server {
+            self.server = server;
+        }
+        self
+    }
+
+    pub(super) fn has_transport_security(&self) -> bool {
+        self.tls.is_some() || self.auth.is_some()
     }
 
     pub fn from_json(value: &serde_json::Value) -> Result<Self> {
@@ -41,6 +62,20 @@ impl CliConfig {
         Ok(Client::connect_with_options(&options).await?)
     }
 
+    pub(super) fn client_options_for(&self, suffix: &str) -> Result<ClientOptions> {
+        let mut options = self.client_options()?;
+        let durable_id = format!(
+            "{}-{suffix}",
+            self.connect.durable_id.as_deref().unwrap_or("morrow-cli")
+        );
+        // Keep the configured authenticated client ID: the server's allowlist
+        // may contain that exact ID but not generated benchmark variants.
+        // Durable IDs remain unique per worker so concurrent consumers do not
+        // contend for the same durable state.
+        options.durable_id = Some(durable_id);
+        Ok(options)
+    }
+
     pub(super) fn client_options(&self) -> Result<ClientOptions> {
         let auth = self
             .auth
@@ -60,6 +95,7 @@ impl CliConfig {
             verbose: self.connect.verbose,
             ack_timeout_ms: self.connect.ack_timeout_ms,
             max_in_flight: self.connect.max_in_flight,
+            ack_contract_version: None,
         })
     }
 }

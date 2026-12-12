@@ -146,11 +146,15 @@ impl ClusterHarness {
             let dir = TestDir::new();
             let listener = TcpListener::bind(node.client_addr).await.unwrap();
             let config = Config {
+                production: false,
+                allow_insecure_development: false,
                 listen: node.client_addr,
+                websocket: None,
                 http_listen: enable_routes.then_some(node.http_addr),
                 admin_token: enable_routes.then_some("test-admin-token".to_string()),
                 admin_tls: secure.then(tls_config),
                 quotas: Default::default(),
+                tenant_quotas: Default::default(),
                 wal_dir: dir.path().join("wal"),
                 encryption_key_dir: None,
                 encryption_active_key_version: 1,
@@ -163,11 +167,14 @@ impl ClusterHarness {
                 max_fetch_messages: server::config::DEFAULT_MAX_FETCH_MESSAGES,
                 max_fetch_bytes: server::config::DEFAULT_MAX_FETCH_BYTES,
                 max_encoded_batch_bytes: server::config::DEFAULT_MAX_ENCODED_BATCH_BYTES,
+                audit_max_records: 10_000,
+                audit_segment_bytes: 16 * 1_048_576,
                 verbose: false,
                 tls: None,
                 auth: auth.clone(),
                 cluster: Some(ClusterConfig {
                     enabled: true,
+                    role: server::config::ClusterRole::Combined,
                     node_id: node.node_id,
                     auth_token: "test-cluster-token".to_string(),
                     raft_listen: node.raft_addr,
@@ -199,12 +206,14 @@ impl ClusterHarness {
                             },
                         })
                         .collect(),
+                    controller_voters: nodes.iter().map(|node| node.node_id).collect(),
                     election_timeout_min_ms: 150,
                     election_timeout_max_ms: 300,
                     heartbeat_interval_ms: 50,
                     snapshot_threshold: 100,
                 }),
                 streams: test_streams(),
+                views: Default::default(),
             };
             let broker = Morrow::open(config).unwrap();
             let server = broker.clone();
@@ -240,7 +249,16 @@ impl ClusterHarness {
                 && observed.iter().all(|observed| *observed == Some(leader))
                 && self.nodes.iter().any(|node| node.node_id == leader)
             {
-                return leader;
+                let mut assignments_ready = true;
+                for broker in &self.brokers {
+                    if broker.cluster_partition_assignment_count().await == 0 {
+                        assignments_ready = false;
+                        break;
+                    }
+                }
+                if assignments_ready {
+                    return leader;
+                }
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
@@ -515,11 +533,15 @@ impl Harness {
         let addr = listener.local_addr().unwrap();
         let max_payload = 1024;
         let config = Config {
+            production: false,
+            allow_insecure_development: false,
             listen: addr,
+            websocket: None,
             http_listen: None,
             admin_token: None,
             admin_tls: None,
             quotas: Default::default(),
+            tenant_quotas: Default::default(),
             wal_dir: wal_dir.path().to_path_buf(),
             encryption_key_dir: None,
             encryption_active_key_version: 1,
@@ -532,11 +554,14 @@ impl Harness {
             max_fetch_messages: server::config::DEFAULT_MAX_FETCH_MESSAGES,
             max_fetch_bytes: server::config::DEFAULT_MAX_FETCH_BYTES,
             max_encoded_batch_bytes: server::config::DEFAULT_MAX_ENCODED_BATCH_BYTES,
+            audit_max_records: 10_000,
+            audit_segment_bytes: 16 * 1_048_576,
             verbose: false,
             tls,
             auth,
             cluster: None,
             streams: test_streams(),
+            views: Default::default(),
         };
         let broker = Morrow::open(config).unwrap();
         let server = broker.clone();
@@ -576,7 +601,11 @@ fn test_streams() -> server::stream::StreamCatalog {
                 subjects: vec![subject.to_string()],
                 partitions: 1,
                 partitioning: Default::default(),
-                storage: Default::default(),
+                storage: server::stream::StoragePolicy {
+                    mode: server::stream::StorageMode::Quorum,
+                    replicas: 3,
+                    min_ack_replicas: 2,
+                },
                 retention: Default::default(),
             })
             .collect(),

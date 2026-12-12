@@ -1,4 +1,6 @@
 use super::*;
+use crate::partition_log::MessageEnvelope;
+use crate::stream::PartitionId;
 use crate::stream::{
     PartitionFallback, PartitioningPolicy, PartitioningStrategy, RetentionPolicy, StoragePolicy,
     StreamDefinition, StreamId,
@@ -37,8 +39,31 @@ fn replica_data_retention_rewrites_physical_history() {
             .append(&DataAppendRequest {
                 leader_id: 1,
                 leader_epoch: 1,
+                replica_set_generation: 1,
                 fsync: false,
                 committed_high_watermark: offset.checked_sub(1),
+                predecessor_offset: offset.checked_sub(1),
+                predecessor_checksum: None,
+                batch_digest: crate::partition_log::committed_envelope_checksum(
+                    &crate::partition_log::MessageEnvelope {
+                        namespace: "default".into(),
+                        stream: definition.name.clone(),
+                        partition: crate::stream::PartitionId(0),
+                        offset,
+                        subject: "orders/created".into(),
+                        key: None,
+                        headers: vec![],
+                        timestamp_ms,
+                        reply_to: None,
+                        schema_id: None,
+                        payload: vec![offset as u8],
+                        partitioning_epoch: 0,
+                        leader_epoch: 1,
+                        legacy_seq: offset,
+                    },
+                )
+                .unwrap(),
+                durability: DurabilityBoundary::Memory,
                 envelope: crate::partition_log::MessageEnvelope {
                     namespace: "default".into(),
                     stream: definition.name.clone(),
@@ -72,6 +97,9 @@ fn assignment() -> HashMap<String, PartitionAssignmentMetadata> {
         partition_key("orders", 0),
         PartitionAssignmentMetadata {
             replicas: [1].into_iter().collect(),
+            active_commit_set: [1].into_iter().collect(),
+            replica_set_generation: 1,
+            phase: PartitionReconfigurationPhase::Stable,
             leader_id: 1,
             leader_epoch: 1,
         },
@@ -131,6 +159,128 @@ async fn raft_request_rejects_node_id_that_differs_from_certificate() {
         err.to_string()
             .contains("Raft request node ID does not match peer certificate")
     );
+}
+
+#[tokio::test]
+async fn binary_partition_frames_preserve_byte_strings_and_reject_unknown_versions() {
+    let request = RaftRequest::DataAppend(DataAppendRequest {
+        leader_id: 1,
+        leader_epoch: 2,
+        replica_set_generation: 1,
+        fsync: true,
+        committed_high_watermark: Some(4),
+        predecessor_offset: Some(4),
+        predecessor_checksum: Some(7),
+        batch_digest: 0,
+        durability: DurabilityBoundary::LocalFlush,
+        envelope: MessageEnvelope {
+            namespace: "default".into(),
+            stream: StreamId::new("orders").unwrap(),
+            partition: PartitionId(0),
+            offset: 5,
+            subject: "orders.created".into(),
+            key: Some(vec![0, 1, 255]),
+            headers: Vec::new(),
+            timestamp_ms: 1,
+            reply_to: None,
+            schema_id: None,
+            payload: vec![0, 127, 255],
+            partitioning_epoch: 1,
+            leader_epoch: 2,
+            legacy_seq: 0,
+        },
+    });
+    let mut frame = Vec::new();
+    write_frame(&mut frame, &request).await.unwrap();
+    assert_eq!(frame[4], RAFT_PROTOCOL_VERSION);
+    assert!(!frame.windows(3).any(|window| window == [0, b',', 1]));
+    let mut reader = &frame[..];
+    let decoded: RaftRequest = read_frame(&mut reader).await.unwrap();
+    assert!(matches!(decoded, RaftRequest::DataAppend(_)));
+
+    let batch = RaftRequest::DataAppendBatch(vec![match request {
+        RaftRequest::DataAppend(request) => request,
+        _ => unreachable!(),
+    }]);
+    let mut batch_frame = Vec::new();
+    write_frame(&mut batch_frame, &batch).await.unwrap();
+    let mut batch_reader = &batch_frame[..];
+    assert!(matches!(
+        read_frame::<_, RaftRequest>(&mut batch_reader).await.unwrap(),
+        RaftRequest::DataAppendBatch(requests) if requests.len() == 1
+    ));
+
+    frame[4] = RAFT_PROTOCOL_VERSION.saturating_add(1);
+    let mut reader = &frame[..];
+    let error = read_frame::<_, RaftRequest>(&mut reader).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported Raft protocol version")
+    );
+}
+
+#[test]
+fn partition_batch_size_accounts_for_envelope_metadata() {
+    let envelope = MessageEnvelope {
+        namespace: "tenant-with-a-long-name".into(),
+        stream: StreamId::new("orders").unwrap(),
+        partition: PartitionId(0),
+        offset: 0,
+        subject: "orders.created.with.additional.routing.metadata".into(),
+        key: Some(vec![1; 64]),
+        headers: vec![crate::partition_log::MessageHeader {
+            name: "trace-id".into(),
+            value: "trace-value".into(),
+        }],
+        timestamp_ms: 0,
+        reply_to: Some("reply.orders".into()),
+        schema_id: None,
+        payload: vec![2; 8],
+        partitioning_epoch: 1,
+        leader_epoch: 1,
+        legacy_seq: 0,
+    };
+    assert!(data_append_envelope_bytes(&envelope) > envelope.payload.len());
+}
+
+#[test]
+fn partition_append_batches_are_single_partition_and_contiguous() {
+    let request = DataAppendRequest {
+        leader_id: 1,
+        leader_epoch: 1,
+        replica_set_generation: 1,
+        fsync: false,
+        committed_high_watermark: None,
+        predecessor_offset: Some(4),
+        predecessor_checksum: None,
+        batch_digest: 0,
+        durability: DurabilityBoundary::Memory,
+        envelope: MessageEnvelope {
+            namespace: "default".into(),
+            stream: StreamId::new("orders").unwrap(),
+            partition: PartitionId(0),
+            offset: 5,
+            subject: "orders.created".into(),
+            key: None,
+            headers: Vec::new(),
+            timestamp_ms: 0,
+            reply_to: None,
+            schema_id: None,
+            payload: vec![1],
+            partitioning_epoch: 1,
+            leader_epoch: 1,
+            legacy_seq: 1,
+        },
+    };
+    let mut next = request.clone();
+    next.envelope.offset = 6;
+    next.predecessor_offset = Some(5);
+    assert!(valid_data_append_batch(&[request.clone(), next]));
+
+    let mut mixed = request.clone();
+    mixed.envelope.partition = PartitionId(1);
+    assert!(!valid_data_append_batch(&[request, mixed]));
 }
 
 #[test]
@@ -229,6 +379,11 @@ fn partition_leader_epoch_must_be_committed_before_the_new_leader_can_commit_dat
         .unwrap()
         .replicas
         .insert(2);
+    assignments
+        .get_mut(&partition_key("orders", 0))
+        .unwrap()
+        .active_commit_set
+        .insert(2);
     state.apply_command(BrokerCommand::MetadataBootstrap {
         streams: vec![stream()],
         assignments,
@@ -272,6 +427,105 @@ fn partition_leader_epoch_must_be_committed_before_the_new_leader_can_commit_dat
             leader_epoch: 2,
         }
     );
+}
+
+#[test]
+fn fenced_reconfiguration_requires_catch_up_before_activation_and_fences_old_generation() {
+    let mut state = DurableState::new(nodes());
+    let mut assignments = assignment();
+    let metadata = assignments.get_mut(&partition_key("orders", 0)).unwrap();
+    metadata.replicas.insert(2);
+    state.apply_command(BrokerCommand::MetadataBootstrap {
+        streams: vec![stream()],
+        assignments,
+        security_references: BTreeSet::new(),
+        feature_gates: BTreeSet::new(),
+    });
+    assert!(matches!(
+        state.apply_command(BrokerCommand::PartitionCommit {
+            stream: "orders".into(),
+            partition: 0,
+            offset: 0,
+            checksum: 7,
+            leader_id: 1,
+            leader_epoch: 1,
+        }),
+        BrokerResponse::PartitionCommit { .. }
+    ));
+    assert!(matches!(
+        state.apply_command(BrokerCommand::PartitionReconfiguration {
+            stream: "orders".into(),
+            partition: 0,
+            generation: 1,
+            phase: PartitionReconfigurationPhase::CatchingUp {
+                candidate: 2,
+                committed_offset: 0,
+                digest: 7
+            },
+            replicas: [1, 2].into_iter().collect(),
+            active_commit_set: [1].into_iter().collect(),
+            leader_id: 1,
+            leader_epoch: 1,
+            committed_offset: None,
+            committed_checksum: None,
+        }),
+        BrokerResponse::PartitionReconfiguration { .. }
+    ));
+    assert_eq!(
+        state.apply_command(BrokerCommand::PartitionReconfiguration {
+            stream: "orders".into(),
+            partition: 0,
+            generation: 2,
+            phase: PartitionReconfigurationPhase::Activating { candidate: 2 },
+            replicas: [1, 2].into_iter().collect(),
+            active_commit_set: [1, 2].into_iter().collect(),
+            leader_id: 1,
+            leader_epoch: 2,
+            committed_offset: Some(0),
+            committed_checksum: Some(7),
+        }),
+        BrokerResponse::PartitionReconfiguration {
+            generation: 2,
+            phase: PartitionReconfigurationPhase::Activating { candidate: 2 },
+        }
+    );
+    assert_eq!(
+        state.apply_command(BrokerCommand::PartitionCommit {
+            stream: "orders".into(),
+            partition: 0,
+            offset: 1,
+            checksum: 8,
+            leader_id: 1,
+            leader_epoch: 2,
+        }),
+        BrokerResponse::Noop
+    );
+    assert!(matches!(
+        state.apply_command(BrokerCommand::PartitionReconfiguration {
+            stream: "orders".into(),
+            partition: 0,
+            generation: 2,
+            phase: PartitionReconfigurationPhase::Stable,
+            replicas: [1, 2].into_iter().collect(),
+            active_commit_set: [1, 2].into_iter().collect(),
+            leader_id: 2,
+            leader_epoch: 3,
+            committed_offset: None,
+            committed_checksum: None,
+        }),
+        BrokerResponse::PartitionReconfiguration { .. }
+    ));
+    assert!(matches!(
+        state.apply_command(BrokerCommand::PartitionCommit {
+            stream: "orders".into(),
+            partition: 0,
+            offset: 1,
+            checksum: 8,
+            leader_id: 2,
+            leader_epoch: 3,
+        }),
+        BrokerResponse::PartitionCommit { .. }
+    ));
 }
 
 #[test]
@@ -354,5 +608,71 @@ fn policy_replacements_are_monotonic_and_consensus_managed() {
             },
         }),
         BrokerResponse::Noop
+    );
+}
+
+#[test]
+fn initial_partition_leaders_round_robin_across_data_brokers() {
+    let eligible = [3, 7, 11];
+    let leaders = (0..7)
+        .map(|partition| super::runtime::initial_partition_leader(&eligible, partition))
+        .collect::<Vec<_>>();
+    assert_eq!(leaders, vec![3, 7, 11, 3, 7, 11, 3]);
+}
+
+#[test]
+fn initial_partition_replicas_are_stable_and_bounded_when_brokers_grow() {
+    let original = [3, 7, 11];
+    let expanded = [3, 7, 11, 19];
+    let first = super::runtime::initial_partition_replicas("orders", 4, &original, 2);
+    assert_eq!(
+        first,
+        super::runtime::initial_partition_replicas("orders", 4, &original, 2)
+    );
+    assert_eq!(first.len(), 2);
+    assert!(first.iter().all(|node| original.contains(node)));
+
+    let after_add = super::runtime::initial_partition_replicas("orders", 4, &expanded, 2);
+    assert_eq!(after_add.len(), 2);
+    assert!(after_add.iter().all(|node| expanded.contains(node)));
+}
+
+#[test]
+fn stream_partition_update_advances_epoch_and_adds_only_new_assignments() {
+    let mut state = DurableState::new(nodes());
+    let assignments = assignment();
+    state.apply_command(BrokerCommand::MetadataBootstrap {
+        streams: vec![stream()],
+        assignments,
+        security_references: BTreeSet::new(),
+        feature_gates: BTreeSet::new(),
+    });
+    let mut expanded = stream();
+    expanded.partitions = 2;
+    expanded.partitioning.epoch = 2;
+    let mut new_assignment = PartitionAssignmentMetadata {
+        replicas: [1].into_iter().collect(),
+        active_commit_set: [1].into_iter().collect(),
+        replica_set_generation: 1,
+        phase: PartitionReconfigurationPhase::Stable,
+        leader_id: 1,
+        leader_epoch: 1,
+    };
+    new_assignment.normalize();
+    assert_eq!(
+        state.apply_command(BrokerCommand::StreamPartitionsUpdate {
+            stream: expanded,
+            assignments: [(partition_key("orders", 1), new_assignment)]
+                .into_iter()
+                .collect(),
+        }),
+        BrokerResponse::StreamPartitionsUpdate
+    );
+    assert_eq!(state.stream_definitions["orders"].partitions, 2);
+    assert_eq!(state.stream_definitions["orders"].partitioning.epoch, 2);
+    assert!(
+        state
+            .partition_assignments
+            .contains_key(&partition_key("orders", 1))
     );
 }

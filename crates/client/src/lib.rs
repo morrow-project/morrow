@@ -5,8 +5,14 @@ use rustls::{
     pki_types::{CertificateDer, ServerName},
 };
 use std::{
-    collections::VecDeque, error::Error, fmt, net::SocketAddr, path::Path, path::PathBuf,
-    sync::Arc, time::Duration,
+    collections::{HashMap, HashSet, VecDeque},
+    error::Error,
+    fmt,
+    net::SocketAddr,
+    path::Path,
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
@@ -21,6 +27,7 @@ pub struct Client {
     durable: bool,
     push_credit_messages: usize,
     pending_messages: VecDeque<Message>,
+    pub(crate) ack_contract_version: Option<u16>,
 }
 #[derive(Debug, Clone)]
 pub struct ClientOptions {
@@ -32,6 +39,8 @@ pub struct ClientOptions {
     pub verbose: bool,
     pub ack_timeout_ms: u64,
     pub max_in_flight: usize,
+    /// Optional negotiated producer acknowledgement contract. `None` keeps the legacy wire contract.
+    pub ack_contract_version: Option<u16>,
 }
 #[derive(Debug, Clone)]
 pub struct ClientTlsOptions {
@@ -47,6 +56,7 @@ pub struct Info {
     pub protocol_versions: Vec<u32>,
     pub encodings: Vec<protocol::WireEncoding>,
     pub features: Vec<String>,
+    pub ack_contract_versions: Vec<u16>,
     pub max_frame_size: usize,
     pub max_metadata_size: usize,
     pub max_payload_size: usize,
@@ -75,6 +85,24 @@ pub struct ProducerAck {
     pub offset: Option<u64>,
     pub partitioning_epoch: Option<u64>,
     pub leader_epoch: Option<u64>,
+    pub ack_contract_version: Option<u16>,
+}
+
+pub struct BatchPublishRequest<'a> {
+    pub subject: &'a str,
+    pub payload: &'a [u8],
+    pub level: protocol::AckLevel,
+    pub msg_id: &'a str,
+    pub key: Option<&'a str>,
+}
+
+pub struct BatchPublishRequestWithHeaders<'a> {
+    pub subject: &'a str,
+    pub payload: &'a [u8],
+    pub level: protocol::AckLevel,
+    pub msg_id: &'a str,
+    pub key: Option<&'a str>,
+    pub headers: &'a [(String, String)],
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DurableMessage {
@@ -139,6 +167,9 @@ pub enum ServerFrame {
 #[path = "client/error.rs"]
 mod error;
 pub use error::ClientError;
+pub mod routing;
+#[cfg(test)]
+mod routing_tests;
 use error::Result;
 #[path = "client/auth.rs"]
 mod auth;
@@ -148,6 +179,8 @@ mod client;
 mod frame_parser;
 #[path = "client/helpers.rs"]
 mod helpers;
+#[path = "client/publish.rs"]
+mod publish;
 #[path = "client/pull.rs"]
 mod pull;
 use self::{frame_parser::*, helpers::*};

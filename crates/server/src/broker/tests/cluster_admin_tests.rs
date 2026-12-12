@@ -209,6 +209,31 @@ async fn http_readiness_reports_and_recovers_from_storage_failure() {
 }
 
 #[tokio::test]
+async fn http_readiness_fails_closed_on_audit_failure() {
+    let scenario = Scenario::new();
+    scenario
+        .broker()
+        .audit_failure
+        .store(true, Ordering::Relaxed);
+    let degraded = http_request(scenario.broker(), "/health/ready").await;
+    assert!(degraded.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+    assert!(degraded.contains(r#""reason":"audit_failure""#));
+}
+
+#[tokio::test]
+async fn successful_maintenance_does_not_clear_storage_failure() {
+    let scenario = Scenario::new();
+    scenario
+        .broker()
+        .storage_failure
+        .store(true, Ordering::Relaxed);
+
+    scenario.broker().expire_and_redeliver().await.unwrap();
+
+    assert!(scenario.broker().storage_failure.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
 async fn http_readiness_reports_quorum_loss_separately_from_election() {
     let scenario = Scenario::new_fake_cluster_local_node(3, 1, Some(1));
     scenario.partition_available([1]);
@@ -248,15 +273,39 @@ async fn http_metrics_endpoint_is_authenticated_and_bounded() {
     assert!(response.contains("morrow_publish_latency_us_bucket{le=\"+Inf\"} 0\n"));
     assert!(response.contains("morrow_middleware_executions_total 0\n"));
     assert!(response.contains("morrow_wal_rotations_total 0\n"));
+    assert!(response.contains("morrow_audit_records_written_total 0\n"));
+    assert!(response.contains("morrow_audit_rotations_total 0\n"));
     assert!(response.contains("morrow_cluster_delta_applications_total 0\n"));
     assert!(response.contains("morrow_wal_last_fsync_duration_us 0\n"));
     assert!(response.contains("morrow_partition_retained_messages 0\n"));
     assert!(response.contains("morrow_configured_partitions 3\n"));
+    assert!(response.contains("morrow_assigned_partitions 3\n"));
+    assert!(response.contains("morrow_active_partitions 3\n"));
+    assert!(response.contains("morrow_recovering_partitions 0\n"));
+    assert!(response.contains("morrow_work_compaction_rejections_total 0\n"));
     assert!(response.contains("morrow_cluster_partitions 0\n"));
+    assert!(response.contains("morrow_controller_voters 0\n"));
+    assert!(response.contains("morrow_node_role{role=\"standalone\"} 1\n"));
     assert!(response.contains("morrow_cluster_ready 1\n"));
     assert!(response.contains("morrow_connectors_connected 0\n"));
     assert!(!response.contains("subject="));
     assert!(!response.contains("client_id="));
+    assert!(scenario.broker().metrics_snapshot.read().await.is_some());
+}
+
+#[tokio::test]
+async fn authenticated_audit_status_and_export_endpoints_are_bounded() {
+    let scenario = Scenario::new();
+    let unauthorized = http_request_with_auth(scenario.broker(), "/audit/status", None).await;
+    let status = http_request(scenario.broker(), "/api/v1/audit/status").await;
+    let export = http_request(scenario.broker(), "/api/v1/audit/export").await;
+
+    assert!(unauthorized.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+    assert!(status.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(status.contains("\"records_written\":0"));
+    assert!(status.contains("\"rotations\":0"));
+    assert!(export.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(export.contains("content-type: application/x-ndjson"));
 }
 
 #[tokio::test]
@@ -335,6 +384,29 @@ async fn route_frame_rejects_invalid_auth_token() {
         .unwrap_err();
     assert!(err.to_string().contains("invalid route auth token"));
 }
+
+#[tokio::test]
+async fn route_session_authenticates_once_and_round_trips_binary_frames() {
+    let (mut writer, mut reader) = tokio::io::duplex(4096);
+    let write_task = tokio::spawn(async move {
+        write_route_handshake(&mut writer, "route-secret")
+            .await
+            .unwrap();
+        write_route_session_frame(&mut writer, &RouteFrame::Pong)
+            .await
+            .unwrap();
+    });
+
+    read_route_handshake(&mut reader, "route-secret")
+        .await
+        .unwrap();
+    assert!(matches!(
+        read_route_session_frame(&mut reader).await.unwrap(),
+        Some(RouteFrame::Pong)
+    ));
+    write_task.await.unwrap();
+}
+
 #[tokio::test]
 async fn fake_cluster_follower_without_known_leader_returns_error() {
     let scenario = Scenario::new_fake_cluster_local_node(3, 1, None);

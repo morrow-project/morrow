@@ -18,6 +18,7 @@ pub(super) struct DurableBrokerState {
     pub(super) producer_epochs: HashMap<String, u64>,
     pub(super) producer_sequences: HashMap<(String, u64, u64), ProducerDedupEntry>,
     pub(super) producer_in_flight: HashSet<(String, u64, u64)>,
+    pub(super) acked_cleanup: HashSet<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +48,17 @@ pub(super) fn producer_fingerprint(
 }
 
 impl DurableBrokerState {
+    pub(super) fn ready_connection_ids(&self) -> HashSet<u64> {
+        self.ready_consumers
+            .iter()
+            .flat_map(|consumer_id| {
+                self.consumers
+                    .get(consumer_id)
+                    .into_iter()
+                    .flat_map(|consumer| consumer.members.keys().copied())
+            })
+            .collect()
+    }
     pub(super) fn begin_producer_sequence(
         &mut self,
         producer: &protocol::ProducerSequence,
@@ -216,6 +228,11 @@ pub(super) struct Client {
     pub(super) ack_timeout_ms: u64,
     pub(super) max_in_flight: usize,
     pub(super) protocol_version: u32,
+    pub(super) ack_contract_version: Option<u16>,
+    pub(super) quota_tenant: String,
+    pub(super) quota_usage: crate::quota::TenantQuotaUsage,
+    /// Unacknowledged stream publishes whose fsync is deferred to the end of the read burst.
+    pub(super) deferred_durability: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -328,11 +345,20 @@ pub(super) struct ClusterResponse {
     pub(super) cluster_status: &'static str,
     pub(super) node_id: Option<u64>,
     pub(super) role: &'static str,
+    pub(super) node_role: &'static str,
+    pub(super) controller_voter: bool,
+    pub(super) controller_voters: Vec<u64>,
     pub(super) leader_id: Option<u64>,
     pub(super) peers: Vec<ClusterPeerResponse>,
     pub(super) partitions: Vec<PartitionLeaderResponse>,
     pub(super) routes: Option<RouteTopologyResponse>,
     pub(super) state_application: ClusterStateApplicationResponse,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(super) struct PartitionMetadataResponse {
+    pub(super) version: u32,
+    pub(super) partitions: Vec<PartitionLeaderResponse>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -410,6 +436,13 @@ pub(super) struct ClusterApplicationMetrics {
 
 #[derive(Debug, Default)]
 pub(super) struct BrokerMetrics {
+    pub(super) websocket_connections: AtomicU64,
+    pub(super) websocket_connections_total: AtomicU64,
+    pub(super) websocket_messages_received_total: AtomicU64,
+    pub(super) websocket_messages_sent_total: AtomicU64,
+    pub(super) websocket_bytes_received_total: AtomicU64,
+    pub(super) websocket_bytes_sent_total: AtomicU64,
+    pub(super) websocket_errors_total: AtomicU64,
     pub(super) publishes_total: AtomicU64,
     pub(super) published_bytes_total: AtomicU64,
     pub(super) rejected_operations_total: AtomicU64,
@@ -423,6 +456,8 @@ pub(super) struct BrokerMetrics {
     pub(super) dead_letter_replay_outcomes_total: AtomicU64,
     pub(super) publish_latency_us: LatencyHistogram,
     pub(super) delivery_latency_us: LatencyHistogram,
+    pub(super) state_shard_wait_us: LatencyHistogram,
+    pub(super) state_shard_hold_us: LatencyHistogram,
 }
 
 #[derive(Debug)]
@@ -478,9 +513,14 @@ pub(super) struct PartitionLeaderResponse {
     pub(super) stream: String,
     pub(super) partition: u32,
     pub(super) replicas: Vec<u64>,
+    pub(super) active_commit_set: Vec<u64>,
+    pub(super) replica_set_generation: u64,
+    pub(super) phase: crate::raft::PartitionReconfigurationPhase,
     pub(super) leader_id: u64,
     pub(super) leader_client_addr: Option<String>,
     pub(super) leader_epoch: u64,
+    pub(super) partitioning_epoch: u64,
+    pub(super) partitioning: crate::stream::PartitioningPolicy,
     pub(super) high_watermark: Option<u64>,
 }
 
@@ -507,6 +547,46 @@ pub(super) struct QuotasResponse {
     pub(super) transient_subscriptions: StateQuotaUsage,
     pub(super) durable_consumers: StateQuotaUsage,
     pub(super) outbound_bytes_per_connection_limit: usize,
+    pub(super) tenant_quotas: HashMap<String, crate::quota::TenantQuotaStatus>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(super) struct ViewStatusResponse {
+    pub(super) name: String,
+    pub(super) tenant: String,
+    pub(super) source_stream: String,
+    pub(super) paused: bool,
+    pub(super) entries: usize,
+    pub(super) positions: std::collections::BTreeMap<String, u64>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(super) struct ViewQueryResponse {
+    pub(super) name: String,
+    pub(super) tenant: String,
+    pub(super) key: String,
+    pub(super) value: Option<Vec<u8>>,
+    pub(super) positions: std::collections::BTreeMap<String, u64>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub(super) struct ViewCreateRequest {
+    pub(super) tenant: String,
+    pub(super) source_stream: String,
+    pub(super) source_subject: Option<String>,
+    pub(super) key_header: Option<String>,
+    pub(super) max_entries: usize,
+    pub(super) max_value_bytes: usize,
+    pub(super) watch_capacity: usize,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(super) struct ViewWatchResponse {
+    pub(super) name: String,
+    pub(super) tenant: String,
+    pub(super) since: u64,
+    pub(super) events: Vec<crate::materialized_view::ViewEvent>,
+    pub(super) positions: std::collections::BTreeMap<String, u64>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -559,6 +639,14 @@ pub(super) struct StreamResponse {
     pub(super) retained_messages: usize,
     pub(super) retained_bytes: u64,
     pub(super) partition_status: Vec<crate::partition_log::PartitionRetentionStatus>,
+    pub(super) partition_expansion: Option<PartitionExpansionResponse>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(super) struct PartitionExpansionResponse {
+    pub(super) current_partitions: u32,
+    pub(super) current_epoch: u64,
+    pub(super) pending: Option<crate::partition_expansion::ExpansionPlan>,
 }
 
 #[derive(Debug, serde::Serialize)]

@@ -122,6 +122,7 @@ impl FakeClusterRuntime {
         &self,
         mut envelope: MessageEnvelope,
         fsync: bool,
+        _cluster_durable: bool,
     ) -> Result<MessageEnvelope> {
         let (command, leader_epoch) = {
             let mut inner = self.inner.lock().unwrap();
@@ -145,6 +146,9 @@ impl FakeClusterRuntime {
                 key,
                 crate::raft::PartitionAssignmentMetadata {
                     replicas: replicas.clone(),
+                    active_commit_set: replicas.clone(),
+                    replica_set_generation: 1,
+                    phase: crate::raft::PartitionReconfigurationPhase::Stable,
                     leader_id: leader,
                     leader_epoch,
                 },

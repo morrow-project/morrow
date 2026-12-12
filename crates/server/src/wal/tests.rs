@@ -8,7 +8,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use super::wal::{segment_path, segmented_paths, tmp_segment_path};
+use super::files::{segment_path, segmented_paths, tmp_segment_path};
 use super::*;
 
 static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -50,6 +50,41 @@ fn opens_empty_directory_with_v1_segment() {
     assert_eq!(wal.active_bytes, SEGMENT_HEADER_LEN);
     assert!(segment_path(dir.path(), 1).is_file());
     assert_eq!(replay.next_seq, 1);
+}
+
+#[test]
+fn reports_partition_batch_and_flush_metrics() {
+    let dir = TestDir::new();
+    let (mut wal, _) = open_wal(dir.path());
+    let records = [
+        PartitionAppendRecord {
+            seq: 1,
+            stream: "orders".to_string(),
+            partition: 0,
+            offset: 1,
+            subject: "orders/created".to_string(),
+        },
+        PartitionAppendRecord {
+            seq: 2,
+            stream: "orders".to_string(),
+            partition: 0,
+            offset: 2,
+            subject: "orders/updated".to_string(),
+        },
+    ];
+    for record in &records {
+        wal.append_partition_append(record).unwrap();
+    }
+    wal.note_partition_append_batch(2, 128);
+    wal.flush().unwrap();
+
+    let status = wal.status(0, 0);
+    assert_eq!(status.partition_append_batches, 1);
+    assert_eq!(status.partition_append_records, 2);
+    assert_eq!(status.partition_append_bytes, 128);
+    assert_eq!(status.partition_append_batch_max_records, 2);
+    assert_eq!(status.partition_append_batch_max_bytes, 128);
+    assert_eq!(status.flushes, 1);
 }
 
 #[test]
@@ -307,7 +342,7 @@ fn checkpoint_removes_covered_segments() {
 fn truncates_torn_final_active_record_on_replay() {
     let dir = TestDir::new();
     let path = segment_path(dir.path(), 1);
-    let mut file = super::wal::create_segment(&path).unwrap();
+    let mut file = super::files::create_segment(&path).unwrap();
     file.write_all(&100_u32.to_le_bytes()).unwrap();
     file.write_all(b"partial").unwrap();
     drop(file);
@@ -323,12 +358,12 @@ fn truncates_torn_final_active_record_on_replay() {
 fn corrupt_sealed_segment_fails_replay() {
     let dir = TestDir::new();
     let first = segment_path(dir.path(), 1);
-    let mut file = super::wal::create_segment(&first).unwrap();
+    let mut file = super::files::create_segment(&first).unwrap();
     file.write_all(&100_u32.to_le_bytes()).unwrap();
     file.write_all(b"partial").unwrap();
     drop(file);
     let second = segment_path(dir.path(), 2);
-    super::wal::create_segment(&second).unwrap();
+    super::files::create_segment(&second).unwrap();
 
     let err = Wal::open(
         dir.path(),

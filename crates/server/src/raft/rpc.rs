@@ -10,7 +10,13 @@ pub(super) enum RaftRequest {
         data: Vec<u8>,
     },
     DataAppend(DataAppendRequest),
+    DataAppendBatch(Vec<DataAppendRequest>),
+    DataCommit(DataCommitRequest),
     DataProgress(DataProgressRequest),
+    DataManifest(DataManifestRequest),
+    DataHeartbeat(DataHeartbeatRequest),
+    DataSnapshotChunk(DataSnapshotChunk),
+    BrokerControl(protocol::broker_control::BrokerControlFrame),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -26,22 +32,28 @@ pub(super) enum RaftResponse {
     Vote(VoteResponse<u64>),
     FullSnapshot(SnapshotResponse<u64>),
     DataAppend(DataAppendResponse),
+    DataAppendBatch(Vec<DataAppendResponse>),
+    DataCommit(DataCommitResponse),
     DataProgress(Option<u64>),
+    DataManifest(DataManifestResponse),
+    DataHeartbeat(DataHeartbeatResponse),
+    DataSnapshotChunkAck { offset: u64, checksum: u32 },
+    BrokerControl(protocol::broker_control::BrokerControlFrame),
     Error(String),
 }
 
 pub(super) async fn serve_raft(
     raft: BrokerRaft,
     state_machine: StateMachineStore,
-    listen: SocketAddr,
+    listener: TcpListener,
     auth_token: String,
     partition_data: SharedReplicaData,
     tls: Option<RaftTlsRuntime>,
     quotas: Arc<crate::quota::QuotaRuntime>,
+    broker_control: crate::broker::BrokerControlRegistry,
+    accepts_broker_control: bool,
 ) -> Result<()> {
-    let listener = TcpListener::bind(listen)
-        .await
-        .with_context(|| format!("binding Raft listener {listen}"))?;
+    let io_gate = Arc::new(tokio::sync::Semaphore::new(64));
     loop {
         let (stream, _) = listener.accept().await.context("accepting Raft RPC")?;
         let Some(permit) = quotas.try_raft() else {
@@ -52,6 +64,9 @@ pub(super) async fn serve_raft(
         let auth_token = auth_token.clone();
         let partition_data = partition_data.clone();
         let tls = tls.clone();
+        let io_gate = io_gate.clone();
+        let broker_control = broker_control.clone();
+        let accepts_broker_control = accepts_broker_control;
         tokio::spawn(async move {
             let _permit = permit;
             let result = if let Some(tls) = tls {
@@ -73,6 +88,9 @@ pub(super) async fn serve_raft(
                                 &auth_token,
                                 partition_data,
                                 Some(peer_id),
+                                io_gate,
+                                broker_control,
+                                accepts_broker_control,
                             )
                             .await
                         }
@@ -89,6 +107,9 @@ pub(super) async fn serve_raft(
                     &auth_token,
                     partition_data,
                     None,
+                    io_gate,
+                    broker_control,
+                    accepts_broker_control,
                 )
                 .await
             };
@@ -106,6 +127,9 @@ pub(super) async fn handle_raft_stream<S>(
     auth_token: &str,
     partition_data: SharedReplicaData,
     tls_peer_id: Option<u64>,
+    io_gate: Arc<tokio::sync::Semaphore>,
+    broker_control: crate::broker::BrokerControlRegistry,
+    accepts_broker_control: bool,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -139,28 +163,214 @@ where
                 );
                 let committed = metadata.partition_commits.get(&key);
                 let assignment = metadata.partition_assignments.get(&key);
-                if raft.current_leader().await != Some(request.leader_id)
-                    || assignment.is_none_or(|assignment| {
-                        assignment.leader_id != request.leader_id
-                            || assignment.leader_epoch != request.leader_epoch
-                    })
-                {
+                if assignment.is_none_or(|assignment| {
+                    assignment.leader_id != request.leader_id
+                        || assignment.leader_epoch != request.leader_epoch
+                        || assignment.replica_set_generation != request.replica_set_generation
+                }) {
                     RaftResponse::Error("fenced partition leader epoch".to_string())
+                } else if request.batch_digest
+                    != crate::partition_log::committed_envelope_checksum(&request.envelope)
+                        .unwrap_or_default()
+                {
+                    RaftResponse::Error(
+                        "partition predecessor or batch digest mismatch".to_string(),
+                    )
                 } else {
                     request.committed_high_watermark =
                         committed.map(|commit| commit.high_watermark);
-                    match partition_data.lock().unwrap().append(&request) {
+                    match run_replica_io(io_gate.clone(), partition_data.clone(), move |store| {
+                        store.append(&request)
+                    })
+                    .await
+                    {
                         Ok(response) => RaftResponse::DataAppend(response),
                         Err(err) => RaftResponse::Error(err.to_string()),
                     }
                 }
             }
+            RaftRequest::DataAppendBatch(requests) => {
+                let metadata = state_machine.durable_state();
+                let valid = requests.iter().all(|request| {
+                    let key = partition_key(
+                        request.envelope.stream.as_str(),
+                        request.envelope.partition.0,
+                    );
+                    metadata
+                        .partition_assignments
+                        .get(&key)
+                        .is_some_and(|assignment| {
+                            assignment.leader_id == request.leader_id
+                                && assignment.leader_epoch == request.leader_epoch
+                                && assignment.replica_set_generation
+                                    == request.replica_set_generation
+                        })
+                        && request.batch_digest
+                            == crate::partition_log::committed_envelope_checksum(&request.envelope)
+                                .unwrap_or_default()
+                });
+                if !valid || !valid_data_append_batch(&requests) {
+                    RaftResponse::Error("invalid partition append batch".to_string())
+                } else {
+                    match run_replica_io(io_gate.clone(), partition_data.clone(), move |store| {
+                        store.append_batch(&requests)
+                    })
+                    .await
+                    {
+                        Ok(response) => RaftResponse::DataAppendBatch(response),
+                        Err(err) => RaftResponse::Error(err.to_string()),
+                    }
+                }
+            }
+            RaftRequest::DataCommit(request) => {
+                let metadata = state_machine.durable_state();
+                let key = partition_key(&request.stream, request.partition.0);
+                let assignment = metadata.partition_assignments.get(&key);
+                if assignment.is_none_or(|assignment| {
+                    assignment.leader_id != request.leader_id
+                        || assignment.leader_epoch != request.leader_epoch
+                        || assignment.replica_set_generation != request.replica_set_generation
+                }) {
+                    RaftResponse::Error("fenced partition commit".to_string())
+                } else {
+                    match run_replica_io(io_gate.clone(), partition_data.clone(), move |store| {
+                        store.commit(&request)
+                    })
+                    .await
+                    {
+                        Ok(response) => RaftResponse::DataCommit(response),
+                        Err(err) => RaftResponse::Error(err.to_string()),
+                    }
+                }
+            }
             RaftRequest::DataProgress(request) => {
-                RaftResponse::DataProgress(partition_data.lock().unwrap().progress(&request))
+                match run_replica_io(io_gate.clone(), partition_data.clone(), move |store| {
+                    Ok(store.progress(&request))
+                })
+                .await
+                {
+                    Ok(progress) => RaftResponse::DataProgress(progress),
+                    Err(err) => RaftResponse::Error(err.to_string()),
+                }
+            }
+            RaftRequest::DataManifest(request) => {
+                let metadata = state_machine.durable_state();
+                match run_replica_io(io_gate.clone(), partition_data.clone(), move |store| {
+                    Ok(store.manifest(&request, &metadata))
+                })
+                .await
+                {
+                    Ok(manifest) => RaftResponse::DataManifest(manifest),
+                    Err(err) => RaftResponse::Error(err.to_string()),
+                }
+            }
+            RaftRequest::DataHeartbeat(request) => {
+                let metadata = state_machine.durable_state();
+                let key = partition_key(&request.stream, request.partition.0);
+                let assignment = metadata.partition_assignments.get(&key);
+                let commit = metadata.partition_commits.get(&key);
+                if assignment.is_none_or(|assignment| {
+                    assignment.replica_set_generation != request.replica_set_generation
+                        || assignment.leader_id != request.leader_id
+                        || assignment.leader_epoch != request.leader_epoch
+                }) {
+                    RaftResponse::Error("fenced partition heartbeat".to_string())
+                } else {
+                    let local_commit = partition_data.lock().ok().and_then(|store| {
+                        store.commit_metadata(&request.stream, request.partition)
+                    });
+                    RaftResponse::DataHeartbeat(DataHeartbeatResponse {
+                        replica_set_generation: request.replica_set_generation,
+                        leader_id: request.leader_id,
+                        leader_epoch: request.leader_epoch,
+                        high_watermark: local_commit
+                            .as_ref()
+                            .map(|commit| commit.high_watermark)
+                            .or_else(|| commit.map(|commit| commit.high_watermark)),
+                    })
+                }
+            }
+            RaftRequest::DataSnapshotChunk(chunk) => {
+                crate::broker_ensure!(
+                    chunk.data.len() <= MAX_RAFT_SNAPSHOT_CHUNK,
+                    "partition snapshot chunk exceeds maximum size"
+                );
+                let checksum = crc32fast::hash(&chunk.data);
+                if checksum != chunk.checksum {
+                    RaftResponse::Error("partition snapshot chunk checksum mismatch".to_string())
+                } else {
+                    RaftResponse::DataSnapshotChunkAck {
+                        offset: chunk.offset,
+                        checksum,
+                    }
+                }
+            }
+            RaftRequest::BrokerControl(frame) => {
+                use protocol::broker_control::BrokerControlFrame;
+                if !accepts_broker_control {
+                    RaftResponse::BrokerControl(BrokerControlFrame::Error(
+                        protocol::broker_control::ControlError {
+                            code: "control_plane_unavailable".to_string(),
+                            message: "broker-only nodes do not host the control plane".to_string(),
+                        },
+                    ))
+                } else {
+                    RaftResponse::BrokerControl(match frame {
+                        BrokerControlFrame::Register(registration) => {
+                            match broker_control.register(registration).await {
+                                Ok(result) => BrokerControlFrame::RegisterAccepted(result.accepted),
+                                Err(error) => BrokerControlFrame::Error(
+                                    protocol::broker_control::ControlError {
+                                        code: "registration_rejected".to_string(),
+                                        message: error.to_string(),
+                                    },
+                                ),
+                            }
+                        }
+                        BrokerControlFrame::Heartbeat(heartbeat) => {
+                            match broker_control.heartbeat(heartbeat).await {
+                                Ok(accepted) => BrokerControlFrame::HeartbeatAccepted(accepted),
+                                Err(error) => BrokerControlFrame::Error(
+                                    protocol::broker_control::ControlError {
+                                        code: "heartbeat_rejected".to_string(),
+                                        message: error.to_string(),
+                                    },
+                                ),
+                            }
+                        }
+                        _ => BrokerControlFrame::Error(protocol::broker_control::ControlError {
+                            code: "unsupported_control_request".to_string(),
+                            message: "control frame is not a request".to_string(),
+                        }),
+                    })
+                }
             }
         };
         write_frame(&mut stream, &response).await?;
     }
+}
+
+async fn run_replica_io<T, F>(
+    io_gate: Arc<tokio::sync::Semaphore>,
+    partition_data: SharedReplicaData,
+    operation: F,
+) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut ReplicaDataStore) -> Result<T> + Send + 'static,
+{
+    let permit = io_gate
+        .try_acquire_owned()
+        .map_err(|_| BrokerError::msg("partition I/O queue is full"))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mut store = partition_data
+            .lock()
+            .map_err(|_| BrokerError::msg("partition I/O lock poisoned"))?;
+        operation(&mut store)
+    })
+    .await
+    .map_err(|err| BrokerError::with_source("partition I/O worker failed", err))?
 }
 
 pub(super) async fn read_authenticated_request<R>(
@@ -190,7 +400,11 @@ where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
-    let body = serde_json::to_vec(value).context("serializing Raft frame")?;
+    // CBOR preserves byte strings as bytes (rather than JSON integer arrays)
+    // while retaining deterministic, length-delimited incremental framing.
+    let mut body = Vec::new();
+    ciborium::into_writer(value, &mut body).context("serializing Raft frame")?;
+    body.insert(0, RAFT_PROTOCOL_VERSION);
     crate::broker_ensure!(
         body.len() <= MAX_RAFT_FRAME,
         "Raft frame exceeds maximum size"
@@ -224,5 +438,12 @@ where
     )
     .await
     .map_err(|_| BrokerError::msg("Raft frame read timed out"))??;
-    serde_json::from_slice(&body).context("decoding Raft frame")
+    let (version, payload) = body
+        .split_first()
+        .ok_or_else(|| BrokerError::msg("empty Raft frame"))?;
+    crate::broker_ensure!(
+        *version == RAFT_PROTOCOL_VERSION,
+        "unsupported Raft protocol version"
+    );
+    ciborium::from_reader(payload).context("decoding Raft frame")
 }

@@ -14,7 +14,8 @@ pub async fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
         println!("morrow-cli {VERSION}");
         return Ok(());
     }
-    let config = CliConfig::load(&args.config_path)?;
+    let config =
+        CliConfig::load(&args.config_path, !args.config_path_explicit)?.with_server(args.server);
     run_command(&config, args.command).await
 }
 
@@ -127,6 +128,35 @@ pub(super) async fn run_command(config: &CliConfig, command: Command) -> Result<
                 }
             }
         }
+        Command::Bench {
+            mode,
+            target,
+            options,
+        } => {
+            if !config.server.ip().is_loopback() && !config.has_transport_security() {
+                eprintln!(
+                    "warning: benchmark is using a remote plaintext connection; configure TLS and authentication for production use"
+                );
+            }
+            let json = options.json;
+            let csv = options.csv.clone();
+            let result = bench::run_benchmark(config.clone(), mode, target, options).await?;
+            if let Some(path) = csv {
+                result.write_csv(&path)?;
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&result).map_err(|err| CliError::with_source(
+                        "serializing benchmark result",
+                        err
+                    ))?
+                );
+            } else {
+                result.print_human();
+            }
+            Ok(())
+        }
     }
 }
 
@@ -144,4 +174,23 @@ pub(super) async fn expect_ok(client: &mut Client) -> Result<()> {
             None => return Err(CliError::msg("connection closed before +OK")),
         }
     }
+}
+
+async fn read_stdin_line() -> Result<String> {
+    tokio::task::spawn_blocking(|| {
+        let mut line = String::new();
+        let read = std::io::stdin()
+            .lock()
+            .read_line(&mut line)
+            .map_err(|err| CliError::with_source("reading response from stdin", err))?;
+        if read == 0 {
+            return Err(CliError::msg("stdin closed before response was provided"));
+        }
+        while line.ends_with('\n') || line.ends_with('\r') {
+            line.pop();
+        }
+        Ok(line)
+    })
+    .await
+    .map_err(|err| CliError::with_source("joining stdin reader task", err))?
 }

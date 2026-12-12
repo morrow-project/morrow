@@ -1,6 +1,48 @@
 use super::*;
 
 impl Morrow {
+    pub(super) fn record_quota_rejection(
+        &self,
+        connection_id: u64,
+        tenant: &str,
+        dimension: &str,
+        reason: &str,
+    ) {
+        let mut details = std::collections::BTreeMap::new();
+        details.insert("dimension".to_string(), dimension.to_string());
+        details.insert("reason".to_string(), reason.to_string());
+        self.record_audit_event(crate::tenancy::AuditEvent {
+            sequence: 0,
+            timestamp_ms: self.hooks.clock.now_ms(),
+            actor: format!("connection:{connection_id}"),
+            tenant: crate::tenancy::TenantId::new(tenant.to_string()).ok(),
+            action: "quota.reject".to_string(),
+            resource: format!("tenant/{tenant}/quota"),
+            outcome: "denied".to_string(),
+            details,
+        });
+    }
+    pub(super) async fn tenant_for_connection(&self, connection_id: u64) -> Result<String> {
+        let durable_id = self
+            .connections
+            .lock()
+            .await
+            .clients
+            .get(&connection_id)
+            .and_then(|client| client.durable_id.clone());
+        if !self.config.auth.enabled {
+            return Ok("default".to_string());
+        }
+        let durable_id = durable_id
+            .ok_or_else(|| BrokerError::msg("authenticated client is missing durable identity"))?;
+        self.config
+            .auth
+            .clients
+            .get(&durable_id)
+            .map(|client| client.tenant.clone())
+            .ok_or_else(|| BrokerError::msg("unknown authenticated client"))
+    }
+
     pub fn policy_store(&self) -> Arc<crate::tenancy::PolicyStore> {
         self.policy.clone()
     }
@@ -58,12 +100,17 @@ impl Morrow {
         )
     }
 
-    pub(super) fn record_audit_event(&self, event: crate::tenancy::AuditEvent) {
-        let _ = self
+    pub(super) fn record_audit_event(&self, event: crate::tenancy::AuditEvent) -> Result<()> {
+        let result = self
             .audit
             .lock()
             .expect("audit log lock poisoned")
-            .append(event);
+            .append(event)
+            .map(|_| ());
+        if result.is_err() {
+            self.audit_failure.store(true, Ordering::Relaxed);
+        }
+        result
     }
 
     pub(super) fn record_authorization_denial(
@@ -86,7 +133,9 @@ impl Morrow {
             outcome: "denied".to_string(),
             details,
         };
-        self.record_audit_event(event);
+        if let Err(error) = self.record_audit_event(event) {
+            error!(%error, "audit append failed while recording authorization denial");
+        }
     }
 
     pub(super) async fn authorize_publish(
