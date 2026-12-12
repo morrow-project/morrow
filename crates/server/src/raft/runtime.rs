@@ -1,4 +1,5 @@
 use super::*;
+use openraft::async_runtime::{Instant as _, watch::WatchReceiver as _};
 
 #[derive(Clone)]
 pub struct RaftRuntime {
@@ -566,14 +567,16 @@ impl RaftRuntime {
 
     pub async fn quorum_available(&self) -> bool {
         let metrics = self.raft.metrics();
-        let metrics = metrics.borrow();
+        let metrics = metrics.borrow_watched();
         if metrics.current_leader.is_none() {
             return false;
         }
+        let window = std::time::Duration::from_millis(self.heartbeat_interval_ms.saturating_mul(3));
         metrics.current_leader != Some(self.node_id)
             || metrics
-                .millis_since_quorum_ack
-                .is_some_and(|elapsed| elapsed <= self.heartbeat_interval_ms.saturating_mul(3))
+                .last_quorum_acked
+                .as_ref()
+                .is_some_and(|acked| acked.elapsed() <= window)
     }
 
     pub async fn leader_client_addr(&self) -> Option<String> {

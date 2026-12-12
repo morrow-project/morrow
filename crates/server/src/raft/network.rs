@@ -1,5 +1,9 @@
 use super::*;
+use openraft::network::v2::RaftNetworkV2;
 use tracing::Instrument;
+
+/// Error type of every peer RPC. openraft-0.10 takes the type config and the remote error.
+pub(super) type PeerRpcError = RPCError<BrokerRaftConfig>;
 
 #[derive(Clone)]
 pub(super) struct NetworkFactory {
@@ -41,17 +45,17 @@ pub(super) enum RaftConnection {
     Plain(TcpStream),
     Tls(tokio_rustls::client::TlsStream<TcpStream>),
 }
-impl RaftNetwork<BrokerRaftConfig> for NetworkClient {
+
+impl RaftNetworkV2<BrokerRaftConfig> for NetworkClient {
+    type SnapshotData = Vec<u8>;
+
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<BrokerRaftConfig>,
         _option: RPCOption,
-    ) -> std::result::Result<
-        AppendEntriesResponse<u64>,
-        RPCError<u64, BasicNode, openraft::error::RaftError<u64>>,
-    > {
+    ) -> std::result::Result<AppendResult<BrokerRaftConfig>, PeerRpcError> {
         match self.request(RaftRequest::AppendEntries(rpc)).await? {
-            RaftResponse::AppendEntries(response) => Ok(response),
+            RaftResponse::AppendEntries(response) => Ok(response.into()),
             RaftResponse::Error(message) => Err(network_error(message)),
             _ => Err(network_error("unexpected append_entries response")),
         }
@@ -59,12 +63,9 @@ impl RaftNetwork<BrokerRaftConfig> for NetworkClient {
 
     async fn vote(
         &mut self,
-        rpc: VoteRequest<u64>,
+        rpc: VoteRequest<BrokerRaftConfig>,
         _option: RPCOption,
-    ) -> std::result::Result<
-        VoteResponse<u64>,
-        RPCError<u64, BasicNode, openraft::error::RaftError<u64>>,
-    > {
+    ) -> std::result::Result<VoteResponse<BrokerRaftConfig>, PeerRpcError> {
         match self.request(RaftRequest::Vote(rpc)).await? {
             RaftResponse::Vote(response) => Ok(response),
             RaftResponse::Error(message) => Err(network_error(message)),
@@ -72,28 +73,39 @@ impl RaftNetwork<BrokerRaftConfig> for NetworkClient {
         }
     }
 
+    /// A pre-vote must reach the peer's `Raft::pre_vote`. The trait default would grant it
+    /// locally, which bypasses the pre-vote check.
+    async fn pre_vote(
+        &mut self,
+        rpc: VoteRequest<BrokerRaftConfig>,
+        _option: RPCOption,
+    ) -> std::result::Result<VoteResponse<BrokerRaftConfig>, PeerRpcError> {
+        match self.request(RaftRequest::PreVote(rpc)).await? {
+            RaftResponse::Vote(response) => Ok(response),
+            RaftResponse::Error(message) => Err(network_error(message)),
+            _ => Err(network_error("unexpected pre_vote response")),
+        }
+    }
+
     async fn full_snapshot(
         &mut self,
-        vote: Vote<u64>,
-        snapshot: Snapshot<BrokerRaftConfig>,
+        vote: BrokerVote,
+        snapshot: BrokerSnapshot,
         _cancel: impl std::future::Future<Output = ReplicationClosed> + Send + 'static,
         _option: RPCOption,
-    ) -> std::result::Result<SnapshotResponse<u64>, StreamingError<BrokerRaftConfig, Fatal<u64>>>
+    ) -> std::result::Result<SnapshotResponse<BrokerRaftConfig>, StreamingError<BrokerRaftConfig>>
     {
         match self
             .request(RaftRequest::FullSnapshot {
                 vote,
                 meta: snapshot.meta,
-                data: *snapshot.snapshot,
+                data: snapshot.snapshot,
             })
             .await
             .map_err(|err| match err {
                 RPCError::Unreachable(err) => StreamingError::Unreachable(err),
                 RPCError::Network(err) => StreamingError::Network(err),
                 RPCError::Timeout(err) => StreamingError::Timeout(err),
-                RPCError::PayloadTooLarge(err) => {
-                    StreamingError::Unreachable(Unreachable::new(&err))
-                }
                 RPCError::RemoteError(err) => StreamingError::Unreachable(Unreachable::new(&err)),
             })? {
             RaftResponse::FullSnapshot(response) => Ok(response),
@@ -126,8 +138,7 @@ impl NetworkClient {
     pub(super) async fn request(
         &self,
         request: RaftRequest,
-    ) -> std::result::Result<RaftResponse, RPCError<u64, BasicNode, openraft::error::RaftError<u64>>>
-    {
+    ) -> std::result::Result<RaftResponse, PeerRpcError> {
         async {
             let mut connection = self.connection.lock().await;
             if connection.is_none() {
@@ -149,12 +160,7 @@ impl NetworkClient {
         .await
     }
 
-    async fn connect(
-        &self,
-    ) -> std::result::Result<
-        RaftConnection,
-        RPCError<u64, BasicNode, openraft::error::RaftError<u64>>,
-    > {
+    async fn connect(&self) -> std::result::Result<RaftConnection, PeerRpcError> {
         let stream = TcpStream::connect(&self.addr).await.map_err(|err| {
             RPCError::Unreachable(Unreachable::new(&io::Error::new(
                 err.kind(),
@@ -193,7 +199,7 @@ impl NetworkClient {
         &self,
         stream: &mut S,
         request: RaftRequest,
-    ) -> std::result::Result<RaftResponse, RPCError<u64, BasicNode, openraft::error::RaftError<u64>>>
+    ) -> std::result::Result<RaftResponse, PeerRpcError>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {

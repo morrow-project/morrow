@@ -3,10 +3,11 @@ use super::*;
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) enum RaftRequest {
     AppendEntries(AppendEntriesRequest<BrokerRaftConfig>),
-    Vote(VoteRequest<u64>),
+    Vote(VoteRequest<BrokerRaftConfig>),
+    PreVote(VoteRequest<BrokerRaftConfig>),
     FullSnapshot {
-        vote: Vote<u64>,
-        meta: SnapshotMeta<u64, BasicNode>,
+        vote: BrokerVote,
+        meta: BrokerSnapshotMeta,
         data: Vec<u8>,
     },
     DataAppend(DataAppendRequest),
@@ -26,11 +27,41 @@ pub(super) struct AuthenticatedRaftRequest {
     pub(super) request: RaftRequest,
 }
 
+/// Wire form of `AppendResult`. openraft-0.10's `AppendError` is not serde-encodable, so this
+/// mirrors it. The conflict hint is not sent; the leader then backs off one entry at a time,
+/// which is slower to catch up but still correct.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) enum WireAppendResult {
+    Ok(Option<BrokerLogId>),
+    Conflict(BrokerLogId),
+    HigherVote(BrokerVote),
+}
+
+impl From<AppendResult<BrokerRaftConfig>> for WireAppendResult {
+    fn from(result: AppendResult<BrokerRaftConfig>) -> Self {
+        match result {
+            Ok(last) => Self::Ok(last),
+            Err(AppendError::Conflict { log_id, .. }) => Self::Conflict(log_id),
+            Err(AppendError::HigherVote(vote)) => Self::HigherVote(vote),
+        }
+    }
+}
+
+impl From<WireAppendResult> for AppendResult<BrokerRaftConfig> {
+    fn from(result: WireAppendResult) -> Self {
+        match result {
+            WireAppendResult::Ok(last) => Ok(last),
+            WireAppendResult::Conflict(log_id) => Err(AppendError::Conflict { log_id, hint: None }),
+            WireAppendResult::HigherVote(vote) => Err(AppendError::HigherVote(vote)),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) enum RaftResponse {
-    AppendEntries(AppendEntriesResponse<u64>),
-    Vote(VoteResponse<u64>),
-    FullSnapshot(SnapshotResponse<u64>),
+    AppendEntries(WireAppendResult),
+    Vote(VoteResponse<BrokerRaftConfig>),
+    FullSnapshot(SnapshotResponse<BrokerRaftConfig>),
     DataAppend(DataAppendResponse),
     DataAppendBatch(Vec<DataAppendResponse>),
     DataCommit(DataCommitResponse),
@@ -138,17 +169,21 @@ where
         let request = read_authenticated_request(&mut stream, auth_token, tls_peer_id).await?;
         let response = match request {
             RaftRequest::AppendEntries(rpc) => match raft.append_entries(rpc).await {
-                Ok(response) => RaftResponse::AppendEntries(response),
+                Ok(response) => RaftResponse::AppendEntries(response.into()),
                 Err(err) => RaftResponse::Error(err.to_string()),
             },
             RaftRequest::Vote(rpc) => match raft.vote(rpc).await {
                 Ok(response) => RaftResponse::Vote(response),
                 Err(err) => RaftResponse::Error(err.to_string()),
             },
+            RaftRequest::PreVote(rpc) => match raft.pre_vote(rpc).await {
+                Ok(response) => RaftResponse::Vote(response),
+                Err(err) => RaftResponse::Error(err.to_string()),
+            },
             RaftRequest::FullSnapshot { vote, meta, data } => {
-                let snapshot: Snapshot<BrokerRaftConfig> = Snapshot {
+                let snapshot = BrokerSnapshot {
                     meta,
-                    snapshot: Box::new(data),
+                    snapshot: data,
                 };
                 match raft.install_full_snapshot(vote, snapshot).await {
                     Ok(response) => RaftResponse::FullSnapshot(response),

@@ -214,21 +214,11 @@ where
     sync_parent(path)
 }
 
-pub(super) fn storage_error(
-    subject: ErrorSubject<u64>,
-    verb: ErrorVerb,
-    err: io::Error,
-) -> StorageError<u64> {
-    StorageError::from_io_error(subject, verb, err)
-}
-
 pub(super) fn json_io(err: serde_json::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, err)
 }
 
-pub(super) fn network_error(
-    message: impl Into<String>,
-) -> RPCError<u64, BasicNode, openraft::error::RaftError<u64>> {
+pub(super) fn network_error(message: impl Into<String>) -> RPCError<BrokerRaftConfig> {
     RPCError::Network(NetworkError::new(&SimpleError(message.into())))
 }
 

@@ -4,16 +4,16 @@ use crate::{
     wal::{ConsumerRecord, PublishRecord},
 };
 use openraft::{
-    BasicNode, Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, LogState, Membership,
-    RaftLogReader, RaftNetwork, RaftNetworkFactory, RaftSnapshotBuilder, Snapshot, SnapshotMeta,
-    SnapshotPolicy, StorageError, StoredMembership, Vote,
+    BasicNode, EntryPayload, LogState, Membership, RaftLogReader, RaftNetworkFactory,
+    RaftSnapshotBuilder, SnapshotPolicy, StoredMembership,
     entry::RaftPayload,
-    error::{Fatal, NetworkError, RPCError, ReplicationClosed, StreamingError, Unreachable},
+    error::{NetworkError, RPCError, ReplicationClosed, StreamingError, Unreachable},
     network::RPCOption,
     raft::{
-        AppendEntriesRequest, AppendEntriesResponse, SnapshotResponse, VoteRequest, VoteResponse,
+        AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, VoteRequest,
+        VoteResponse,
     },
-    storage::{LogFlushed, RaftLogStorage, RaftStateMachine},
+    storage::{IOFlushed, RaftLogStorage, RaftStateMachine},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -43,18 +43,29 @@ const MAX_RAFT_SNAPSHOT_CHUNK: usize = 1024 * 1024;
 const RAFT_FRAME_READ_TIMEOUT_MS: u64 = 5_000;
 /// Versioned binary peer protocol. Unknown versions are rejected rather than
 /// silently falling back to a weaker JSON contract.
-const RAFT_PROTOCOL_VERSION: u8 = 1;
+/// Version 2 carries openraft-0.10 types: `VoteRequest` has `leadership_transfer_from`,
+/// `SnapshotMeta` has no `snapshot_id`, and `PreVote` is a separate request. Version 1 peers
+/// are rejected, so a cluster must be upgraded together.
+const RAFT_PROTOCOL_VERSION: u8 = 2;
+// The std leader id keeps openraft-0.9's encoding (term + voted-for node), so the
+// on-disk log, vote and snapshot formats written by 0.9 decode unchanged.
 openraft::declare_raft_types!(
     pub BrokerRaftConfig:
         D = BrokerCommand,
         R = BrokerResponse,
         NodeId = u64,
         Node = BasicNode,
-        Entry = Entry<BrokerRaftConfig>,
-        SnapshotData = Vec<u8>,
-        AsyncRuntime = openraft::TokioRuntime,
+        Term = u64,
+        LeaderId = openraft::impls::leader_id_std::LeaderId<u64, u64>,
 );
-pub type BrokerRaft = openraft::Raft<BrokerRaftConfig>;
+pub type BrokerRaft = openraft::Raft<BrokerRaftConfig, StateMachineStore>;
+pub type BrokerLogId = openraft::type_config::alias::LogIdOf<BrokerRaftConfig>;
+pub type BrokerVote = openraft::type_config::alias::VoteOf<BrokerRaftConfig>;
+pub type BrokerStoredMembership =
+    openraft::type_config::alias::StoredMembershipOf<BrokerRaftConfig>;
+pub type BrokerSnapshotMeta = openraft::type_config::alias::SnapshotMetaOf<BrokerRaftConfig>;
+pub type BrokerSnapshot = openraft::type_config::alias::SnapshotOf<BrokerRaftConfig, Vec<u8>>;
+pub type BrokerEntry = openraft::type_config::alias::EntryOf<BrokerRaftConfig>;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BrokerCommand {
     MetadataBootstrap {
@@ -111,6 +122,26 @@ pub enum BrokerCommand {
         snapshot: crate::tenancy::PolicySnapshot,
     },
 }
+/// openraft-0.10 requires `Display` on application data. Log lines should name the command,
+/// not dump its payload, so this writes only the variant name.
+impl fmt::Display for BrokerCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::MetadataBootstrap { .. } => "MetadataBootstrap",
+            Self::StreamPartitionsUpdate { .. } => "StreamPartitionsUpdate",
+            Self::PartitionLeaderUpdate { .. } => "PartitionLeaderUpdate",
+            Self::PartitionReconfiguration { .. } => "PartitionReconfiguration",
+            Self::PartitionCommit { .. } => "PartitionCommit",
+            Self::ConsumerUpsert { .. } => "ConsumerUpsert",
+            Self::CursorConsumerUpsert { .. } => "CursorConsumerUpsert",
+            Self::ConsumerDelete { .. } => "ConsumerDelete",
+            Self::GroupUpsert { .. } => "GroupUpsert",
+            Self::PolicyReplace { .. } => "PolicyReplace",
+        };
+        f.write_str(name)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BrokerResponse {
     MetadataBootstrap,
@@ -161,8 +192,8 @@ pub struct DurableState {
     pub partition_commits: HashMap<String, PartitionCommitMetadata>,
     #[serde(default)]
     pub policy: Option<crate::tenancy::PolicySnapshot>,
-    pub last_applied: Option<LogId<u64>>,
-    pub last_membership: StoredMembership<u64, BasicNode>,
+    pub last_applied: Option<BrokerLogId>,
+    pub last_membership: BrokerStoredMembership,
 }
 
 /// The controller-owned portion of durable state disseminated to broker-only
@@ -255,7 +286,9 @@ impl PartitionAssignmentMetadata {
 impl DurableState {
     pub fn new(nodes: BTreeMap<u64, BasicNode>) -> Self {
         let voters = nodes.keys().copied().collect::<BTreeSet<_>>();
-        let membership = Membership::new(vec![voters], nodes);
+        // Every voter is a key of `nodes`, so the membership always validates.
+        let membership =
+            Membership::new(vec![voters], nodes).expect("voters are drawn from the node map");
         Self {
             stream_definitions: HashMap::new(),
             partition_assignments: HashMap::new(),

@@ -114,11 +114,13 @@ async fn raft_request_rejects_invalid_auth_token() {
         node_id: 1,
         auth_token: "wrong-token".into(),
         request: RaftRequest::FullSnapshot {
-            vote: Vote::new_committed(1, 1),
-            meta: SnapshotMeta {
+            vote: BrokerVote::new_committed(1, 1),
+            meta: BrokerSnapshotMeta {
                 last_log_id: None,
-                last_membership: StoredMembership::new(None, Membership::new(vec![], nodes())),
-                snapshot_id: "test".into(),
+                last_membership: StoredMembership::new(
+                    None,
+                    Membership::new(vec![], nodes()).unwrap(),
+                ),
             },
             data: Vec::new(),
         },
@@ -139,11 +141,13 @@ async fn raft_request_rejects_node_id_that_differs_from_certificate() {
         node_id: 1,
         auth_token: "right-token".into(),
         request: RaftRequest::FullSnapshot {
-            vote: Vote::new_committed(1, 1),
-            meta: SnapshotMeta {
+            vote: BrokerVote::new_committed(1, 1),
+            meta: BrokerSnapshotMeta {
                 last_log_id: None,
-                last_membership: StoredMembership::new(None, Membership::new(vec![], nodes())),
-                snapshot_id: "test".into(),
+                last_membership: StoredMembership::new(
+                    None,
+                    Membership::new(vec![], nodes()).unwrap(),
+                ),
             },
             data: Vec::new(),
         },

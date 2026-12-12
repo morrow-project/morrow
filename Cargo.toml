@@ -35,7 +35,7 @@ sha2 = { version = "0.11.3", default-features = false }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["alloc"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 getrandom = { version = "0.4.4", default-features = false, features = ["std"] }
-openraft = { version = "0.9.25", default-features = false, features = ["generic-snapshot-data", "serde", "storage-v2"] }
+openraft = { version = "0.10.2", default-features = false, features = ["serde", "tokio-rt"] }
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "grpc-tonic"] }
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "rt-tokio"] }
