@@ -22,7 +22,7 @@ version = "0.5.2"
 edition = "2024"
 
 [workspace.dependencies]
-aws-lc-rs = { version = "1.18.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
 ciborium = "0.2.2"
 client = { path = "crates/client" }
 broker-pem = { path = "crates/pem" }
@@ -30,26 +30,26 @@ cli = { path = "crates/cli" }
 protocol = { path = "crates/protocol" }
 server = { path = "crates/server" }
 connector = { path = "crates/connector" }
-crc32fast = { version = "1.5.0", default-features = false, features = ["std"] }
-sha2 = { version = "0.10.9", default-features = false }
-ed25519-dalek = { version = "2.2.0", default-features = false, features = ["alloc"] }
+crc32fast = { version = "1.5.6", default-features = false, features = ["std"] }
+sha2 = { version = "0.11.3", default-features = false }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["alloc"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
-getrandom = { version = "0.4.3", default-features = false, features = ["std"] }
+getrandom = { version = "0.4.4", default-features = false, features = ["std"] }
 openraft = { version = "0.9.25", default-features = false, features = ["generic-snapshot-data", "serde", "storage-v2"] }
-opentelemetry = { version = "0.32.0", default-features = false, features = ["trace"] }
-opentelemetry-otlp = { version = "0.32.0", default-features = false, features = ["trace", "grpc-tonic"] }
-opentelemetry_sdk = { version = "0.32.0", default-features = false, features = ["trace", "rt-tokio"] }
-rustls = { version = "0.23.43", default-features = false, features = ["aws_lc_rs", "std"] }
-serde = { version = "1.0.229", default-features = false, features = ["derive", "std"] }
-serde_json = { version = "1.0.151", default-features = false, features = ["std"] }
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "grpc-tonic"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "rt-tokio"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
+serde = { version = "1.0.230", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
 simulation = { path = "crates/simulation" }
-tokio = { version = "1.53.1", default-features = false, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-rustls = { version = "0.26.4", default-features = false }
+tokio = { version = "1.54.2", default-features = false, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
-tracing-opentelemetry = "0.33.0"
+tracing-opentelemetry = "0.34.0"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["ansi", "env-filter", "fmt", "registry", "std"] }
-wasmtime = { version = "47.0.4", default-features = false, features = ["anyhow", "cranelift", "pooling-allocator", "runtime", "std"] }
+wasmtime = { version = "51.0.1", default-features = false, features = ["anyhow", "cranelift", "pooling-allocator", "runtime", "std"] }
 
 [profile.release]
 codegen-units = 1
